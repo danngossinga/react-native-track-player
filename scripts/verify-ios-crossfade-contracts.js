@@ -311,20 +311,83 @@ assert(
   'iOS pingPong must publish every playWhenReady change, even one without a state change (play() on an empty queue).'
 );
 
-// The crossfade engines' load timeout is the app's `prepareTimeoutMs`, never a fixed number.
-const waitForReadyItem = section(engine, 'private func waitForReadyItem(', 'private func waitForPlaying(');
+// The crossfade engine's waits all run on the tested StallWaitDriver (PlaybackBackend.swift):
+// the load (one wait under prepareTimeoutMs, cap-only until the asset is playable, then
+// stallTimeoutMs through the ready wait, the seek and the preroll), every seek (prepareTimeoutMs,
+// as on Android) and the play start (playStartTimeoutMs).
+const enginePrepare = section(engine, 'func prepare(track: Track', 'func seek(to position: Double');
+const engineSeek = section(engine, 'func seek(to position: Double', 'func play(\n        rate: Float,');
+const waitForPlaying = section(engine, 'private func waitForPlaying(', 'private func startWait(');
+const startWait = section(engine, 'private func startWait(', 'private func endWait(');
+const prepareGiveUp = section(enginePrepare, ') { [weak self] verdict, watch in', 'loadWait = wait');
 assert(
-  waitForReadyItem.includes('.milliseconds(prepareTimeoutMs())') &&
-    !/\.milliseconds\(\d+\)/.test(waitForReadyItem),
-  'iOS engine ready wait must use the prepareTimeoutMs provider, not a fixed delay.'
+  enginePrepare.includes('let wait = startWait(\n            totalTimeoutMs: prepareTimeoutMs(),\n            readings: { loadItem.map(Self.loadProgress(of:)) }') &&
+    enginePrepare.includes('loadItem = item\n                wait.noteProgress()') &&
+    (enginePrepare.match(/wait\.noteProgress\(\)/g) || []).length === 2 &&
+    enginePrepare.includes('self.seek(to: position, watched: false)') &&
+    prepareGiveUp.includes('settle(.failure(NSError(') &&
+    prepareGiveUp.includes('self.pendingAsset?.cancelLoading()') &&
+    prepareGiveUp.includes('self.player.cancelPendingPrerolls()') &&
+    prepareGiveUp.includes('loadItem?.cancelPendingSeeks()') &&
+    (enginePrepare.match(/guard let self = self, self\.generation == currentGeneration, !settled else \{ return \}/g) || []).length === 4 &&
+    // The settle step and the preroll callback both refuse a second result after a give-up.
+    (enginePrepare.match(/guard !settled else \{ return \}/g) || []).length === 2 &&
+    engineSeek.includes('seekWait = startWait(\n                totalTimeoutMs: prepareTimeoutMs(),') &&
+    engineSeek.includes('if watched, completion != nil {') &&
+    section(engineSeek, ') { [weak self] verdict, watch in', 'player.seek(to: time').includes('finish(.failure(NSError(') &&
+    waitForPlaying.includes('playWait = startWait(\n            totalTimeoutMs: timeoutMs,') &&
+    waitForPlaying.includes('return (self.player.currentItem.map(Self.loadProgress(of:)) ?? [0, 0]) + [self.currentTime]') &&
+    waitForPlaying.indexOf(') { [weak self] verdict, watch in') > 0 &&
+    waitForPlaying.slice(waitForPlaying.indexOf(') { [weak self] verdict, watch in')).includes('finish(.failure(NSError(') &&
+    startWait.includes('stallTimeoutMs: stallTimeoutMs(),\n            totalTimeoutMs: totalTimeoutMs,') &&
+    startWait.includes('waits.append(created)') &&
+    startWait.includes('created.start()') &&
+    section(engine, 'func reset() {', 'private func preroll(').includes('waits.forEach { $0.cancel() }') &&
+    !engine.includes('asyncAfter') &&
+    !engine.includes('DispatchWorkItem') &&
+    engine.includes('let loadedSeconds = item.loadedTimeRanges.reduce(0.0) { total, value in') &&
+    engine.includes('total + Double(max(0, event.numberOfBytesTransferred))') &&
+    engine.includes('var stallTimeoutMs: () -> Int = { stallTimeoutDefaultMs }') &&
+    engine.includes('waitForPlaying(generation: currentGeneration, timeoutMs: playStartTimeoutMs(), completion: completion)') &&
+    orchestrator.includes('engineA.stallTimeoutMs = stallTimeoutMs') &&
+    orchestrator.includes('engineB.stallTimeoutMs = stallTimeoutMs'),
+  'iOS engine load, seek and play start must wait on StallWaitDriver with stallTimeoutMs and their limits.'
+);
+const driverSource = section(facade, 'final class StallWaitDriver {', 'func backendStepTimeout(');
+const transactionTests = read('ios/RNTrackPlayerTests/PlaybackBackendTransactionTests.swift');
+assert(
+  driverSource.includes('let verdict = readings().map { watch.check(at: at, readings: $0) } ?? watch.capVerdict(at: at)') &&
+    driverSource.includes('guard isActive else { return }') &&
+    ['testWaitDriverKeepsASlowButProgressingWaitUntilItsCap', 'testWaitDriverFailsAStalledWaitAtTheStallTimeout',
+      'testWaitDriverWithoutASignalIsBoundOnlyByItsCapAndAStageRestartsTheStallClock',
+      'testWaitDriverReschedulesUntilCancelledAndThenNeverGivesUp', 'testCrossfadeIncomingStallReadsTheGraceItIsGiven']
+      .every((name) => transactionTests.includes(`func ${name}()`)),
+  'The iOS wait driver must stay in the tested core with its tests.'
+);
+// The crossfade fallback grace is the app's incomingStallGraceMs, never a number.
+assert(
+  orchestrator.includes('var incomingStallGraceMs: () -> Int = { incomingStallGraceDefaultMs }') &&
+    orchestrator.includes('if crossfadeIncomingStalled(\n            elapsedMs: context.elapsedMs,\n            graceMs: incomingStallGraceMs(),') &&
+    !/elapsedMs >= \d/.test(orchestrator) &&
+    facade.includes('let incomingStallGraceDefaultMs = 2000') &&
+    player.includes('private let incomingStallGrace = TimeoutSetting(optionKey: "incomingStallGraceMs", defaultMs: incomingStallGraceDefaultMs)') &&
+    player.includes('stallTimeout, incomingStallGrace]') &&
+    section(player, 'case .pingPong:', 'return PingPongPlaybackBackend(').includes('orchestrator.incomingStallGraceMs = { [weak self] in self?.incomingStallGrace.milliseconds ?? incomingStallGraceDefaultMs }') &&
+    section(player, 'public func setupPlayer(', 'installPlaybackBackendFacade(initialKind:').includes('playbackOrchestrator.incomingStallGraceMs = { [weak self] in self?.incomingStallGrace.milliseconds ?? incomingStallGraceDefaultMs }') &&
+    ['src/interfaces/PlayerOptions.ts', 'src/interfaces/UpdateOptions.ts'].every((f) => read(f).includes('incomingStallGraceMs?: number;')) &&
+    ['docs/docs/api/objects/player-options.md', 'docs/docs/api/objects/update-options.md'].every((f) => read(f).includes('| `incomingStallGraceMs` |')),
+  'iOS crossfade fallback must read incomingStallGraceMs.'
 );
 // Parser, stored setting and step formula live in PlaybackBackend.swift, tested by RNTrackPlayerTests.
 assert(
-  facade.includes('let prepareTimeoutDefaultMs = 5000') &&
+  facade.includes('let prepareTimeoutDefaultMs = 60000') &&
     facade.includes('final class TimeoutSetting') &&
-    facade.includes('let playStartTimeoutDefaultMs = 8000') &&
-    facade.includes('let standardReadyTimeoutDefaultMs = 5000') &&
-    facade.includes('let standardSeekTimeoutDefaultMs = 25000') &&
+    facade.includes('let playStartTimeoutDefaultMs = 60000') &&
+    facade.includes('let standardReadyTimeoutDefaultMs = 60000') &&
+    facade.includes('let standardSeekTimeoutDefaultMs = 60000') &&
+    facade.includes('let stallTimeoutDefaultMs = 10000') &&
+    facade.includes('struct StallWatch') &&
+    read('ios/RNTrackPlayerTests/PlaybackBackendTransactionTests.swift').includes('testStallWatchKeepsASlowButProgressingLoadPastTheStallTimeout') &&
     facade.includes('func backendStepTimeout(loadTimeoutMs: Int, playStartTimeoutMs: Int) -> TimeInterval') &&
     read('ios/RNTrackPlayerTests/PlaybackBackendTransactionTests.swift').includes('testPrepareTimeoutSettingKeepsTheDefaultUntilTheAppGivesAValidValue'),
   'iOS prepareTimeoutMs parsing, setting and step formula must stay in the tested core.'
@@ -348,7 +411,11 @@ const pingPongFactory = section(player, 'case .pingPong:', 'return PingPongPlayb
 const setupPlayerTimeout = section(player, 'public func setupPlayer(', 'installPlaybackBackendFacade(initialKind:');
 assert(
   player.includes('private let prepareTimeout = TimeoutSetting(optionKey: "prepareTimeoutMs", defaultMs: prepareTimeoutDefaultMs)') &&
-    section(player, 'private func applyTimeouts(', '@objc(updateOptions:').includes('for setting in [prepareTimeout, playStartTimeout, standardReadyTimeout, standardSeekTimeout]') &&
+    section(player, 'private func applyTimeouts(', '@objc(updateOptions:').includes('for setting in [prepareTimeout, playStartTimeout, standardReadyTimeout, standardSeekTimeout, stallTimeout, incomingStallGrace]') &&
+    player.includes('private let stallTimeout = TimeoutSetting(optionKey: "stallTimeoutMs", defaultMs: stallTimeoutDefaultMs)') &&
+    pingPongFactory.includes('orchestrator.stallTimeoutMs = { [weak self] in self?.stallTimeout.milliseconds ?? stallTimeoutDefaultMs }') &&
+    setupPlayerTimeout.includes('playbackOrchestrator.stallTimeoutMs = { [weak self] in self?.stallTimeout.milliseconds ?? stallTimeoutDefaultMs }') &&
+    player.includes('stallTimeoutMs: { [weak self] in self?.stallTimeout.milliseconds ?? stallTimeoutDefaultMs },') &&
     section(player, 'private func applyTimeouts(', '@objc(updateOptions:').includes('switch setting.apply(options) {') &&
     pingPongFactory.includes('orchestrator.prepareTimeoutMs = { [weak self] in self?.prepareTimeout.milliseconds ?? prepareTimeoutDefaultMs }') &&
     setupPlayerTimeout.includes('applyTimeouts(config)') &&
@@ -378,20 +445,29 @@ assert(
     player.includes('private let standardSeekTimeout = TimeoutSetting(optionKey: "standardSeekTimeoutMs", defaultMs: standardSeekTimeoutDefaultMs)') &&
     player.includes('readinessTimeoutMs: { [weak self] in self?.standardReadyTimeout.milliseconds ?? standardReadyTimeoutDefaultMs }') &&
     player.includes('seekTimeoutMs: { [weak self] in self?.standardSeekTimeout.milliseconds ?? standardSeekTimeoutDefaultMs }') &&
-    standardBackend2.includes('DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(seekTimeoutMs()), execute: timeout)') &&
+    standardBackend2.includes('let wait = StallWaitDriver(\n            stallTimeoutMs: stallTimeoutMs(),\n            totalTimeoutMs: seekTimeoutMs(),') &&
+    standardBackend2.includes('guard let self = self, let request = request, request.issued else { return nil }') &&
+    standardBackend2.includes('return [self.player.bufferedPosition]') &&
+    standardBackend2.includes('request.issued = true\n            request.wait?.noteProgress()\n            player.seek(to: request.position)') &&
+    standardBackend2.includes('request.wait = wait\n        pendingSeeks.append(request)\n        wait.start()') &&
+    section(standardBackend2, 'func finish(_ result: Result<Void, Error>) {', 'private var pendingSeeks').includes('wait?.cancel()') &&
+    !standardBackend2.includes('DispatchWorkItem { [weak self, weak request]') &&
     !/asyncAfter\(deadline: \.now\(\) \+ [\d.]+, execute: timeout\)/.test(standardBackend2) &&
     !/timeout: TimeInterval = \d/.test(standardBackend2) &&
-    standardBackend2.includes('timeoutMs: readinessTimeoutMs()') &&
-    standardBackend2.includes('timeout: TimeInterval(timeoutMs) / 1000,') &&
+    standardBackend2.includes('timeoutMs: readinessTimeoutMs(),\n                stallTimeoutMs: stallTimeoutMs()') &&
+    standardBackend2.includes('        timeoutMs: timeoutMs,\n        stallTimeoutMs: stallTimeoutMs,\n        observe: {') &&
+    standardBackend2.includes('buffered: player.bufferedPosition') &&
     standardBackend2.includes('self.seekTimeoutMs = seekTimeoutMs') &&
-    standardBackend2.includes('let deadline = Date().addingTimeInterval(timeout)') &&
-    standardBackend2.includes('try waitForStandardPlaybackActivation(player: player, snapshot: snapshot, timeoutMs: readinessTimeoutMs())') &&
+    standardBackend2.includes('self.stallTimeoutMs = stallTimeoutMs') &&
+    standardBackend2.includes('var watch = StallWatch(stallTimeoutMs: stallTimeoutMs, totalTimeoutMs: timeoutMs, startedAt: now())') &&
+    standardBackend2.includes('let verdict = watch.check(at: now(), readings: [observation.buffered])') &&
+    !standardBackend2.includes('Date().addingTimeInterval') &&
+    standardBackend2.includes('stallTimeoutMs: @escaping () -> Int,') &&
     standardBackend2.includes('readinessTimeoutMs: @escaping () -> Int,') &&
     standardBackend2.includes('seekTimeoutMs: @escaping () -> Int,') &&
-    engine.slice(engine.indexOf('private func waitForPlaying(')).includes('.milliseconds(timeoutMs)') &&
     !/\.milliseconds\(\d+\)/.test(engine.slice(engine.indexOf('private func waitForPlaying('))) &&
     setupPlayerTimeout.includes('playbackOrchestrator.playStartTimeoutMs = { [weak self] in self?.playStartTimeout.milliseconds ?? playStartTimeoutDefaultMs }') &&
-    ['playStartTimeoutMs', 'standardReadyTimeoutMs', 'standardSeekTimeoutMs'].every((option) =>
+    ['playStartTimeoutMs', 'standardReadyTimeoutMs', 'standardSeekTimeoutMs', 'stallTimeoutMs'].every((option) =>
       playerOptions.includes(`${option}?: number;`) &&
         read('src/interfaces/UpdateOptions.ts').includes(`${option}?: number;`) &&
         playerOptionsDocs.includes(`| \`${option}\` |`) &&
