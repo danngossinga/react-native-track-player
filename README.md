@@ -73,9 +73,12 @@ Added fork surface:
 - `playStartTimeoutMs` (crossfade, default 8000: how long playback may take to
   start), `standardReadyTimeoutMs` (standard backend, default 5000) and
   `standardSeekTimeoutMs` (standard, default 25000: how long a seek may take):
-  the player's other waits, on iOS and Android, with the same rules. On iOS, a backend switch and the play used to resume after
-  an interruption wait the longer of the load timeout plus 5 s and the
-  play-start timeout plus 2 s (at least 10 s).
+  the player's other waits, on iOS and Android, with the same rules. On iOS, a
+  backend switch and the play used to resume after an interruption wait the
+  longer of the load timeout plus 5 s and the play-start timeout plus 2 s (at
+  least 10 s). Two differences: on Android, a backend switch does not wait for
+  playback to start; and a standard seek ends when AVPlayer says it is done on
+  iOS, once enough audio is buffered at the target on Android.
 - `crossFadePrepare(previous?, seekTo?)` prepares the alternate native player.
 - `crossFade(fadeDuration?, fadeInterval?, fadeToVolume?, waitUntil?)` performs
   the two-player overlap transition.
