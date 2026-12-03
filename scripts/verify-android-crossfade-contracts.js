@@ -347,8 +347,6 @@ assert(
     // playStartObservationOf and what it reads are unit tested (ExoSeekPlayerTest).
     awaitPlaying.includes('observe = { playStartObservationOf(player, isCurrent = operationGeneration == generation) }') &&
     read('android/src/test/java/com/doublesymmetry/trackplayer/service/ExoSeekPlayerTest.kt').includes('fun aPlayStartReadsExoPlayer()') &&
-    // A failed player is recognised even when its error has no message (it is loaded again).
-    crossfadeEngine.includes('player.playerError?.let { it.message ?: it.errorCodeName }') &&
     awaitPlaying.includes('player.playWhenReady = false') &&
     awaitPlaying.includes('player.pause()') &&
     awaitPlaying.includes('state = AndroidCrossfadeEngineState.FAILED'),

@@ -137,8 +137,7 @@ internal class AndroidCrossfadeEngine(
         get() = player.volume
 
     override val playerErrorMessage: String?
-        // Never null with an error: its absence means the player is sound.
-        get() = player.playerError?.let { it.message ?: it.errorCodeName }
+        get() = player.playerError?.message
 
     override suspend fun prepare(
         item: TrackAudioItem,
