@@ -529,6 +529,134 @@ class PlayStartWaitTest {
         rig.orchestrator.release()
     }
 
+    @Test
+    fun aPlayAfterAFailedStartLoadsTheTrackAgainAtItsPosition() = runTest {
+        val rig = Rig(this)
+        rig.pausedOnFirstTrack()
+        rig.a.starts = false
+        supervisorScope {
+            val play = async { rig.orchestrator.play() }
+            advanceTimeBy(100L)
+            rig.a.error = "no network"
+            advanceTimeBy(25L)
+            assertEquals("crossfade_engine_error", this@runTest.code(play))
+            rig.a.starts = true
+            rig.a.position = 5_000L
+            val loads = rig.a.loads
+            val again = async { rig.orchestrator.play() }
+            advanceTimeBy(100L)
+            assertEquals("ok", this@runTest.code(again))
+            assertEquals(loads + 1, rig.a.loads)
+            assertEquals(5_000L, rig.orchestrator.positionMs)
+        }
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aPlayAfterAFailedStartThatCannotLoadIsInErrorAndCanBeTriedAgain() = runTest {
+        val rig = Rig(this)
+        rig.pausedOnFirstTrack()
+        rig.a.starts = false
+        supervisorScope {
+            val play = async { rig.orchestrator.play() }
+            advanceTimeBy(100L)
+            rig.a.error = "no network"
+            advanceTimeBy(25L)
+            assertEquals("crossfade_engine_error", this@runTest.code(play))
+            rig.a.failsToLoad = true
+            val again = async { rig.orchestrator.play() }
+            assertEquals("crossfade_engine_error", this@runTest.code(again))
+            assertEquals(AndroidPlaybackOrchestratorState.ERROR, rig.orchestrator.state)
+            rig.a.failsToLoad = false
+            rig.a.starts = true
+            val third = async { rig.orchestrator.play() }
+            assertEquals("ok", this@runTest.code(third))
+        }
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        rig.orchestrator.release()
+    }
+
+    // updateMetadataForTrack: the backend replaces the item, then sets the queue.
+    @Test
+    fun aMetadataUpdateDuringAStartKeepsPlaying() = runTest {
+        val rig = Rig(this)
+        rig.pausedOnFirstTrack()
+        val items = rig.lastItems
+        rig.a.starts = false
+        supervisorScope {
+            val play = async { rig.orchestrator.play() }
+            advanceTimeBy(100L)
+            val replaced = TrackAudioItem(track = items[1].track, type = MediaType.DEFAULT, audioUrl = items[1].audioUrl, title = "New title", duration = 60_000L)
+            rig.orchestrator.setQueue(listOf(items[0], replaced, items[2]))
+            rig.a.starts = true
+            advanceTimeBy(100L)
+            assertEquals("ok", this@runTest.code(play))
+        }
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        assertTrue(rig.orchestrator.playWhenReady)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun theSameQueueDuringAStartKeepsPlaying() = runTest {
+        val rig = Rig(this)
+        rig.pausedOnFirstTrack()
+        rig.a.starts = false
+        supervisorScope {
+            val play = async { rig.orchestrator.play() }
+            advanceTimeBy(100L)
+            rig.orchestrator.setQueue(rig.lastItems)
+            rig.a.starts = true
+            advanceTimeBy(100L)
+            assertEquals("ok", this@runTest.code(play))
+        }
+        rig.orchestrator.release()
+    }
+
+    // PROBE 3: pause during a natural advance that interrupts the incoming wait, before the gate looks again.
+    @Test
+    fun aMovedOrReplacedTrackDuringAStartPausesAsOnIOS() = runTest {
+        for (move in listOf(false, true)) {
+            val rig = Rig(this)
+            rig.pausedOnFirstTrack()
+            val items = rig.lastItems
+            rig.a.starts = false
+            supervisorScope {
+                val play = async { rig.orchestrator.play() }
+                advanceTimeBy(100L)
+                rig.orchestrator.setQueue(
+                    if (move) listOf(items[0], items[2], items[1]) else listOf(items[0], items[1], rig.items(1)[0])
+                )
+                assertEquals("cancelled", this@runTest.code(play))
+            }
+            assertEquals(AndroidPlaybackOrchestratorState.PAUSED, rig.orchestrator.state)
+            rig.orchestrator.release()
+        }
+    }
+
+    @Test
+    fun aMetadataUpdateDuringTheIncomingWaitKeepsTheFade() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        val items = rig.lastItems
+        rig.b.starts = false
+        supervisorScope {
+            val fade = async { rig.orchestrator.crossFade(1_000.0, 20.0, 1.0, 0.0) }
+            advanceTimeBy(100L)
+            rig.orchestrator.setQueue(listOf(items[0], items[1].copy(title = "New title"), items[2]))
+            rig.b.starts = true
+            advanceTimeBy(100L)
+            runCurrent()
+            assertEquals(1, rig.orchestrator.currentIndex)
+            assertEquals(AndroidPlaybackOrchestratorState.CROSSFADING, rig.orchestrator.state)
+            advanceTimeBy(2_000L)
+            assertEquals("ok", this@runTest.code(fade))
+        }
+        rig.orchestrator.release()
+    }
+
     private class Rig(private val scope: TestScope) {
         val delegate = Recorder()
         val a = Engine("engineA") { scope.currentTime }
@@ -578,6 +706,8 @@ class PlayStartWaitTest {
         var ended = false
         var error: String? = null
         var failed = false
+        var failsToLoad = false
+        var loads = 0
 
         override val positionMs get() = position
         override val durationMs get() = preparedItem?.duration ?: 0L
@@ -597,7 +727,10 @@ class PlayStartWaitTest {
             generation += 1
             ended = false
             playWhenReady = false
+            loads += 1
+            error = if (failsToLoad) "no network" else null // As ExoPlayer's prepare.
             preparedItem = item
+            if (failsToLoad) throw RejectionException("no network", "crossfade_engine_error")
             position = positionMs
         }
         override fun play(rate: Float) { playWhenReady = true }

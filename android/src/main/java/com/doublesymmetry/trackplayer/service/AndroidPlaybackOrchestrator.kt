@@ -138,6 +138,9 @@ internal class AndroidPlaybackOrchestrator private constructor(
     /** The ticket of the active engine's play start being waited for ([awaitPlaybackStart]), if any. */
     private var playStart: PlaybackOperationTicket? = null
 
+    /** The ticket of the crossfade whose incoming song's start is being waited for, if any. */
+    private var incomingStart: PlaybackOperationTicket? = null
+
     /** The last play start that failed: crossFade's error handling must not report it again. */
     private var playStartFailure: RejectionException? = null
 
@@ -305,6 +308,16 @@ internal class AndroidPlaybackOrchestrator private constructor(
         val nextQueue = items.toList()
         val queueChanged = queue.size != nextQueue.size ||
             queue.indices.any { index -> queue[index] !== nextQueue[index] }
+        // As on iOS, where a metadata update edits the track in place and an unchanged queue returns
+        // at once: the same tracks in the same order do not cancel a start being waited for. (A
+        // queue set from JS has new track objects, so it is a new queue, as on iOS.)
+        val sameTracks = queue.size == nextQueue.size &&
+            queue.indices.all { index -> queue[index].track === nextQueue[index].track }
+        if (sameTracks && (playStart != null || incomingStart != null)) {
+            queue = nextQueue
+            notifySnapshotChanged()
+            return
+        }
         val identityIndex = previousItem?.let { item -> nextQueue.indexOfFirst { it === item } } ?: -1
         val queueIdIndex = previousQueueId?.let { queueId ->
             nextQueue.indexOfFirst { it.track.queueId == queueId }
@@ -881,6 +894,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
         runId: Int,
         ticket: PlaybackOperationTicket
     ) {
+        incomingStart = ticket
         try {
             incomingEngine.awaitPlaying(timeoutMs = playStartTimeoutMs(), ticket = ticket)
             ticket.ensureActive()
@@ -899,6 +913,8 @@ internal class AndroidPlaybackOrchestrator private constructor(
                 }
             }
             throw error
+        } finally {
+            if (incomingStart === ticket) incomingStart = null
         }
     }
 
@@ -1040,9 +1056,18 @@ internal class AndroidPlaybackOrchestrator private constructor(
     ) {
         ticket?.ensureActive()
         val item = queue[index]
-        if (activeEngine.isPreparedFor(item)) return
+        // As iOS, a track whose player failed is loaded again: ExoPlayer stays dead until then.
+        val failed = activeEngine.playerErrorMessage != null
+        if (activeEngine.isPreparedFor(item) && !failed) return
         setState(AndroidPlaybackOrchestratorState.LOADING)
-        activeEngine.prepare(item, positionMs, timeoutMs = prepareTimeoutMs(), ticket = ticket)
+        try {
+            activeEngine.prepare(item, positionMs, timeoutMs = prepareTimeoutMs(), ticket = ticket)
+        } catch (error: RejectionException) {
+            ticket?.ensureActive()
+            // As iOS's failed load: in error, not loading for ever. The next play tries again.
+            if (failed) setState(AndroidPlaybackOrchestratorState.ERROR)
+            throw error
+        }
         ticket?.ensureActive()
     }
 
