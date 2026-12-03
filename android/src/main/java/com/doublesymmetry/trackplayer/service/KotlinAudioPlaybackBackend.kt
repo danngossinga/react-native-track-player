@@ -7,7 +7,6 @@ import com.doublesymmetry.kotlinaudio.players.KotlinAudioExoPlayerAccess
 import com.doublesymmetry.kotlinaudio.players.QueuedAudioPlayer
 import com.doublesymmetry.trackplayer.model.TrackAudioItem
 import com.doublesymmetry.trackplayer.utils.RejectionException
-import com.google.android.exoplayer2.Player
 import java.util.concurrent.TimeUnit
 
 internal interface AndroidPlaybackBackendRouting : PlaybackBackend {
@@ -164,38 +163,11 @@ internal class KotlinAudioPlaybackBackend(
     private var playerReleased = false
 
     private val exoPlayer = KotlinAudioExoPlayerAccess.exoPlayerOf(player)
-    private val seekGate = StandardSeekGate(
-        object : StandardSeekPlayer {
-            // ExoPlayer's item tag: one object per queued track. KotlinAudio's own item is replaced
-            // by a metadata update, which must not cancel a seek (on iOS the track is the same).
-            override val currentTrack: Any?
-                get() = exoPlayer.currentMediaItem?.let { it.localConfiguration?.tag ?: it }
-            override val state: StandardSeekPlayerState
-                get() = when {
-                    exoPlayer.playerError != null -> StandardSeekPlayerState.FAILED
-                    exoPlayer.playbackState == Player.STATE_BUFFERING -> StandardSeekPlayerState.BUFFERING
-                    exoPlayer.playbackState == Player.STATE_IDLE -> StandardSeekPlayerState.STOPPED
-                    else -> StandardSeekPlayerState.SETTLED
-                }
-
-            override fun reloadPaused() {
-                player.playWhenReady = false
-                player.prepare()
-            }
-
-            override fun seekTo(positionMs: Long) = player.seek(positionMs, TimeUnit.MILLISECONDS)
-        },
-        seekTimeoutMs
-    )
-    private val seekListener = object : Player.Listener {
-        override fun onEvents(player: Player, events: Player.Events) {
-            // After all the changes of one step, so the gate never reads a half-updated player.
-            if (events.containsAny(*SEEK_GATE_EVENTS)) seekGate.onPlayerChanged()
-        }
-    }
+    private val seekPlayer = ExoSeekPlayer(exoPlayer, player::prepare)
+    private val seekGate = StandardSeekGate(seekPlayer, seekTimeoutMs)
 
     init {
-        exoPlayer.addListener(seekListener)
+        seekPlayer.watch(seekGate::onPlayerChanged)
     }
 
     override val queueItems: List<TrackAudioItem>
@@ -406,7 +378,7 @@ internal class KotlinAudioPlaybackBackend(
 
     private fun releasePlayer() {
         if (playerReleased) return
-        exoPlayer.removeListener(seekListener)
+        seekPlayer.unwatch()
         onDisposed(player)
         playerReleased = true
     }
@@ -546,16 +518,6 @@ internal class KotlinAudioPlaybackBackend(
     private fun publishCurrentPhysicalItem() {
         player.currentIndex.takeIf { it in player.items.indices }
             ?.let(onLogicalActiveItemActivated)
-    }
-
-    private companion object {
-        /** The player events that can end a seek or let the next one start. */
-        val SEEK_GATE_EVENTS = intArrayOf(
-            Player.EVENT_PLAYBACK_STATE_CHANGED,
-            Player.EVENT_PLAYER_ERROR,
-            Player.EVENT_MEDIA_ITEM_TRANSITION,
-            Player.EVENT_TIMELINE_CHANGED
-        )
     }
 }
 

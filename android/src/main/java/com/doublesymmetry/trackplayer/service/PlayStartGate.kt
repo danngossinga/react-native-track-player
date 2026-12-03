@@ -1,6 +1,7 @@
 package com.doublesymmetry.trackplayer.service
 
 import com.doublesymmetry.trackplayer.utils.RejectionException
+import com.google.android.exoplayer2.Player
 import kotlin.math.min
 
 /** What a crossfade engine's player is doing, for [PlayStartGate]. */
@@ -15,6 +16,17 @@ internal data class PlayStartObservation(
     val isSuppressed: Boolean = false,
     val errorMessage: String? = null,
     val hasError: Boolean = false
+)
+
+/** Reads a crossfade engine's player for [PlayStartGate]. */
+internal fun playStartObservationOf(player: Player, isCurrent: Boolean) = PlayStartObservation(
+    isCurrent = isCurrent,
+    isPlaying = player.isPlaying,
+    hasEnded = player.playbackState == Player.STATE_ENDED,
+    playWhenReady = player.playWhenReady,
+    isSuppressed = player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE,
+    errorMessage = player.playerError?.message,
+    hasError = player.playerError != null
 )
 
 /**

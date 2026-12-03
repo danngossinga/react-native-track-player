@@ -721,8 +721,8 @@ class MusicModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaM
         scope.launch {
         if (verifyServiceBoundOrReject(callback)) return@launch
 
-        musicService.setPlayWhenReady(playWhenReady)
-        callback.resolve(null)
+        // A play can fail or be cancelled: the promise rejects (uncaught here, it would end the app).
+        completeCommand(callback) { musicService.setPlayWhenReady(playWhenReady) }
     }
     }
 

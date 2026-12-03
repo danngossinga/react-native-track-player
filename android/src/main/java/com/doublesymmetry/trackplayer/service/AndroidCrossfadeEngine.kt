@@ -137,7 +137,8 @@ internal class AndroidCrossfadeEngine(
         get() = player.volume
 
     override val playerErrorMessage: String?
-        get() = player.playerError?.message
+        // Never null with an error: its absence means the player is sound.
+        get() = player.playerError?.let { it.message ?: it.errorCodeName }
 
     override suspend fun prepare(
         item: TrackAudioItem,
@@ -200,17 +201,7 @@ internal class AndroidCrossfadeEngine(
         playStartGate.await(
             timeoutMs = timeoutMs,
             ticket = ticket,
-            observe = {
-                PlayStartObservation(
-                    isCurrent = operationGeneration == generation,
-                    isPlaying = player.isPlaying,
-                    hasEnded = player.playbackState == Player.STATE_ENDED,
-                    playWhenReady = player.playWhenReady,
-                    isSuppressed = player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE,
-                    errorMessage = player.playerError?.message,
-                    hasError = player.playerError != null
-                )
-            },
+            observe = { playStartObservationOf(player, isCurrent = operationGeneration == generation) },
             onFailed = {
                 androidXfadeLog("$name play start failed playbackState=${player.playbackState}")
                 // Silent: a player that becomes ready later must not start by itself.

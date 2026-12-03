@@ -344,10 +344,11 @@ assert(
 );
 assert(
   awaitPlaying.includes('timeoutMs = timeoutMs,') &&
-    awaitPlaying.includes('isCurrent = operationGeneration == generation') &&
-    awaitPlaying.includes('isPlaying = player.isPlaying') &&
-    awaitPlaying.includes('hasError = player.playerError != null') &&
-    awaitPlaying.includes('playWhenReady = player.playWhenReady') &&
+    // playStartObservationOf and what it reads are unit tested (ExoSeekPlayerTest).
+    awaitPlaying.includes('observe = { playStartObservationOf(player, isCurrent = operationGeneration == generation) }') &&
+    read('android/src/test/java/com/doublesymmetry/trackplayer/service/ExoSeekPlayerTest.kt').includes('fun aPlayStartReadsExoPlayer()') &&
+    // A failed player is recognised even when its error has no message (it is loaded again).
+    crossfadeEngine.includes('player.playerError?.let { it.message ?: it.errorCodeName }') &&
     awaitPlaying.includes('player.playWhenReady = false') &&
     awaitPlaying.includes('player.pause()') &&
     awaitPlaying.includes('state = AndroidCrossfadeEngineState.FAILED'),
@@ -361,8 +362,11 @@ assert(
     standardBackend.includes('    seekTimeoutMs: () -> Long,') &&
     standardBackend.includes('override suspend fun seekTo(positionMs: Long) { seekGate.seek(positionMs) }') &&
     standardBackend.includes('override suspend fun seekBy(offsetMs: Long) { seekGate.seek(player.position + offsetMs) }') &&
-    standardBackend.includes('exoPlayer.addListener(seekListener)') &&
-    standardBackend.includes('exoPlayer.removeListener(seekListener)'),
+    // ExoSeekPlayer itself is unit tested (ExoSeekPlayerTest).
+    standardBackend.includes('private val seekPlayer = ExoSeekPlayer(exoPlayer, player::prepare)') &&
+    standardBackend.includes('private val seekGate = StandardSeekGate(seekPlayer, seekTimeoutMs)') &&
+    standardBackend.includes('seekPlayer.watch(seekGate::onPlayerChanged)') &&
+    standardBackend.includes('seekPlayer.unwatch()'),
   'Android standard seeks must wait for ExoPlayer, at most standardSeekTimeoutMs.'
 );
 // As on iOS (cancelPendingSeeks): each of these ends the seeks under way.
@@ -384,6 +388,21 @@ for (const [start, stop] of [
   assert(
     section(standardBackend, start, stop).includes('seekGate.cancel()'),
     `Android standard backend must cancel the seeks under way in: ${start}`
+  );
+}
+// These commands can fail or be cancelled: outside completeCommand, the error would end the app and
+// the promise would never settle.
+for (const command of [
+  'skip', 'skipToNext', 'skipToPrevious', 'seekTo', 'seekBy', 'play', 'pause', 'stop', 'reset',
+  'retry', 'load', 'setPlayWhenReady', 'crossFade', 'crossFadePrepare',
+]) {
+  const method = musicModule.split('@ReactMethod').find((part) => new RegExp(`^\\s*fun ${command}\\(`).test(part));
+  const call = `musicService.${command}(`;
+  assert(
+    method && method.includes('completeCommand(callback)') &&
+      method.indexOf('completeCommand(callback)') < method.indexOf(call) &&
+      method.split(call).length === 2,
+    `Android module method ${command} must run in completeCommand.`
   );
 }
 // Both options are typed and documented for Android too.
