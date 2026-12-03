@@ -96,6 +96,8 @@ class PlayWhenReadyWiringTest {
             state = Player.STATE_READY
         }
         override fun play(rate: Float) = Unit
+        override val isPlaying get() = true
+        override suspend fun awaitPlaying(timeoutMs: Long, ticket: PlaybackOperationTicket) = Unit
         override fun pause() = Unit
         override fun reset() { preparedItem = null; state = Player.STATE_IDLE; position = 0L; volume = 0f }
         override fun release() = reset()

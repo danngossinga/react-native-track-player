@@ -43,6 +43,8 @@ internal interface AndroidCrossfadeEnginePort {
     val durationMs: Long
     val bufferedMs: Long
     val isReady: Boolean
+    /** Sound is coming out (or about to): ready, told to play and not held back by the system. */
+    val isPlaying: Boolean
     val playbackState: Int
     val currentVolume: Float
     val playerErrorMessage: String?
@@ -56,6 +58,14 @@ internal interface AndroidCrossfadeEnginePort {
         ticket: PlaybackOperationTicket? = null
     )
     fun play(rate: Float = 1f)
+
+    /**
+     * Waits for the player to play after [play], at most [timeoutMs] in all (no default: every
+     * call passes the app's playStartTimeoutMs). Throws `crossfade_play_start_timeout` or
+     * `crossfade_engine_error` with the player paused, and a cancellation when [ticket] is
+     * cancelled, the engine is reset or the audio focus is lost (see [PlayStartGate]).
+     */
+    suspend fun awaitPlaying(timeoutMs: Long, ticket: PlaybackOperationTicket)
     fun pause()
     fun reset()
     fun release()
@@ -80,6 +90,7 @@ internal class AndroidCrossfadeEngine(
     private var preparedItem: TrackAudioItem? = null
     private var preparedTrackKey: String? = null
     private var operationGeneration = 0L
+    private val playStartGate = PlayStartGate(nowMs = { SystemClock.elapsedRealtime() })
 
     val player: ExoPlayer = ExoPlayer.Builder(context)
         .setMediaSourceFactory(mediaSourceFactory)
@@ -115,6 +126,9 @@ internal class AndroidCrossfadeEngine(
 
     override val isReady: Boolean
         get() = player.playbackState == Player.STATE_READY
+
+    override val isPlaying: Boolean
+        get() = player.isPlaying
 
     override val playbackState: Int
         get() = player.playbackState
@@ -179,6 +193,32 @@ internal class AndroidCrossfadeEngine(
         player.playWhenReady = true
         player.play()
         state = AndroidCrossfadeEngineState.PLAYING
+    }
+
+    override suspend fun awaitPlaying(timeoutMs: Long, ticket: PlaybackOperationTicket) {
+        val generation = operationGeneration
+        playStartGate.await(
+            timeoutMs = timeoutMs,
+            ticket = ticket,
+            observe = {
+                PlayStartObservation(
+                    isCurrent = operationGeneration == generation,
+                    isPlaying = player.isPlaying,
+                    hasEnded = player.playbackState == Player.STATE_ENDED,
+                    playWhenReady = player.playWhenReady,
+                    isSuppressed = player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE,
+                    errorMessage = player.playerError?.message,
+                    hasError = player.playerError != null
+                )
+            },
+            onFailed = {
+                androidXfadeLog("$name play start failed playbackState=${player.playbackState}")
+                // Silent: a player that becomes ready later must not start by itself.
+                player.playWhenReady = false
+                player.pause()
+                state = AndroidCrossfadeEngineState.FAILED
+            }
+        )
     }
 
     override fun pause() {
@@ -289,8 +329,16 @@ internal const val DEFAULT_PREPARE_TIMEOUT_MS = 5000L
 internal const val DEFAULT_STANDARD_READY_TIMEOUT_MS = 5000L
 internal const val STANDARD_READY_TIMEOUT_KEY = "standardReadyTimeoutMs"
 
+/** How long a crossfade engine waits for playback to start after a play (`playStartTimeoutMs`). Same as iOS. */
+internal const val DEFAULT_PLAY_START_TIMEOUT_MS = 8000L
+internal const val PLAY_START_TIMEOUT_KEY = "playStartTimeoutMs"
+
+/** How long the standard backend waits for a seek to complete (`standardSeekTimeoutMs`). Same as iOS. */
+internal const val DEFAULT_STANDARD_SEEK_TIMEOUT_MS = 25000L
+internal const val STANDARD_SEEK_TIMEOUT_KEY = "standardSeekTimeoutMs"
+
 /**
- * A timeout option (`prepareTimeoutMs`, `standardReadyTimeoutMs`), in milliseconds, read from setup
+ * A timeout option (`prepareTimeoutMs`, `playStartTimeoutMs`...), in milliseconds, read from setup
  * or update options: null when it is absent or not a number from 1 to 2147483646, so the current
  * value is kept.
  */

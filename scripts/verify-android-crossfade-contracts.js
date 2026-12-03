@@ -328,4 +328,70 @@ assert(
   'Android standard readiness wait must read standardReadyTimeoutMs, not a fixed 5 s.'
 );
 
+// The wait for playback to start (playStartTimeoutMs) and for a standard seek
+// (standardSeekTimeoutMs): the app's settings reach them, and the parts that unit tests cannot build
+// (the ExoPlayer engine, the KotlinAudio backend) do what the tested gates expect.
+const crossfadeEngine = read('android/src/main/java/com/doublesymmetry/trackplayer/service/AndroidCrossfadeEngine.kt');
+const awaitPlaying = section(crossfadeEngine, 'override suspend fun awaitPlaying(', 'override fun pause()');
+assert(
+  musicService.includes('private val playStartTimeout = TimeoutSetting(DEFAULT_PLAY_START_TIMEOUT_MS)') &&
+    musicService.includes('created.playStartTimeoutMs = { playStartTimeout.milliseconds }') &&
+    applyTimeoutSection.includes('applyTimeout(options, PLAY_START_TIMEOUT_KEY, playStartTimeout)') &&
+    crossfadeEngine.includes('internal const val DEFAULT_PLAY_START_TIMEOUT_MS = 8000L') &&
+    (orchestrator.match(/awaitPlaying\(timeoutMs = playStartTimeoutMs\(\)/g) || []).length === 2 &&
+    (orchestrator.match(/\.awaitPlaying\(/g) || []).length === 2,
+  'Android play starts must all wait playStartTimeoutMs(), the app\'s setting.'
+);
+assert(
+  awaitPlaying.includes('timeoutMs = timeoutMs,') &&
+    awaitPlaying.includes('isCurrent = operationGeneration == generation') &&
+    awaitPlaying.includes('isPlaying = player.isPlaying') &&
+    awaitPlaying.includes('hasError = player.playerError != null') &&
+    awaitPlaying.includes('playWhenReady = player.playWhenReady') &&
+    awaitPlaying.includes('player.playWhenReady = false') &&
+    awaitPlaying.includes('player.pause()') &&
+    awaitPlaying.includes('state = AndroidCrossfadeEngineState.FAILED'),
+  'Android engine play start must watch ExoPlayer, and pause and fail the engine when it gives up.'
+);
+assert(
+  musicService.includes('private val standardSeekTimeout = TimeoutSetting(DEFAULT_STANDARD_SEEK_TIMEOUT_MS)') &&
+    musicService.includes('seekTimeoutMs = { standardSeekTimeout.milliseconds },') &&
+    applyTimeoutSection.includes('applyTimeout(options, STANDARD_SEEK_TIMEOUT_KEY, standardSeekTimeout)') &&
+    crossfadeEngine.includes('internal const val DEFAULT_STANDARD_SEEK_TIMEOUT_MS = 25000L') &&
+    standardBackend.includes('    seekTimeoutMs: () -> Long,') &&
+    standardBackend.includes('override suspend fun seekTo(positionMs: Long) { seekGate.seek(positionMs) }') &&
+    standardBackend.includes('override suspend fun seekBy(offsetMs: Long) { seekGate.seek(player.position + offsetMs) }') &&
+    standardBackend.includes('exoPlayer.addListener(seekListener)') &&
+    standardBackend.includes('exoPlayer.removeListener(seekListener)'),
+  'Android standard seeks must wait for ExoPlayer, at most standardSeekTimeoutMs.'
+);
+// As on iOS (cancelPendingSeeks): each of these ends the seeks under way.
+for (const [start, stop] of [
+  ['override suspend fun restore(', 'override suspend fun prepareActivation('],
+  ['override suspend fun beginHandoffQuiescence(', 'override suspend fun cancelHandoffQuiescence('],
+  ['override suspend fun stopAndMute(', 'override suspend fun suspendControlSurface('],
+  ['override fun pause()', 'override suspend fun seekTo('],
+  ['override suspend fun dispose()', 'private fun releasePlayer()'],
+  ['override fun remove(', 'override fun removeUpcomingTracks('],
+  ['override fun replaceQueue(', 'override fun clearQueue('],
+  ['override fun clearQueue(', 'override suspend fun load('],
+  ['override suspend fun load(', 'override suspend fun skip('],
+  ['override suspend fun skip(', 'override suspend fun skipToNext('],
+  ['override suspend fun skipToNext(', 'override suspend fun skipToPrevious('],
+  ['override suspend fun skipToPrevious(', 'override suspend fun seekBy('],
+  ['override fun stop()', 'override fun setVolume('],
+]) {
+  assert(
+    section(standardBackend, start, stop).includes('seekGate.cancel()'),
+    `Android standard backend must cancel the seeks under way in: ${start}`
+  );
+}
+// Both options are typed and documented for Android too.
+for (const option of ['playStartTimeoutMs', 'standardSeekTimeoutMs']) {
+  for (const doc of ['player-options', 'update-options']) {
+    const row = read(`docs/docs/api/objects/${doc}.md`).split('\n').find((line) => line.startsWith(`| \`${option}\` |`));
+    assert(row && row.includes('| ✅ | ✅ |'), `${option} must be documented as supported on Android and iOS in ${doc}.`);
+  }
+}
+
 console.log('Android crossfade contracts OK');

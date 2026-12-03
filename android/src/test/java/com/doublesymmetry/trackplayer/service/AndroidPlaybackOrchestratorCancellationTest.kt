@@ -816,7 +816,9 @@ class AndroidPlaybackOrchestratorCancellationTest {
             ready = true
         }
 
+        override val isPlaying: Boolean get() = ready
         override fun play(rate: Float) = Unit
+        override suspend fun awaitPlaying(timeoutMs: Long, ticket: PlaybackOperationTicket) = Unit
         override fun pause() = Unit
 
         override fun reset() {
