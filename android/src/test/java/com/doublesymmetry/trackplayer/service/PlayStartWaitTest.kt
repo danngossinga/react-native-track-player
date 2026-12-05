@@ -1,0 +1,823 @@
+package com.doublesymmetry.trackplayer.service
+
+import com.doublesymmetry.kotlinaudio.models.AudioPlayerState
+import com.doublesymmetry.kotlinaudio.models.MediaType
+import com.doublesymmetry.trackplayer.model.Track
+import com.doublesymmetry.trackplayer.model.TrackAudioItem
+import com.doublesymmetry.trackplayer.utils.RejectionException
+import com.google.android.exoplayer2.Player
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+/**
+ * The wait for playback to start (`playStartTimeoutMs`): the real orchestrator and the real
+ * [PlayStartGate], on a fake player that starts only when the test says so.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class PlayStartWaitTest {
+    /** The result of a command that must be over by now (awaiting it would move the time on). */
+    private suspend fun TestScope.code(command: Deferred<Unit>): String {
+        runCurrent()
+        assertTrue("The command is still waiting.", command.isCompleted)
+        return try {
+            command.await()
+            "ok"
+        } catch (error: RejectionException) {
+            error.code
+        }
+    }
+
+    @Test
+    fun keysAndDefaultsAreThoseOfIOS() {
+        assertEquals("playStartTimeoutMs", PLAY_START_TIMEOUT_KEY)
+        assertEquals(8_000L, DEFAULT_PLAY_START_TIMEOUT_MS)
+        assertEquals("standardSeekTimeoutMs", STANDARD_SEEK_TIMEOUT_KEY)
+        assertEquals(25_000L, DEFAULT_STANDARD_SEEK_TIMEOUT_MS)
+        for (default in listOf(DEFAULT_PLAY_START_TIMEOUT_MS, DEFAULT_STANDARD_SEEK_TIMEOUT_MS)) {
+            val setting = TimeoutSetting(default)
+            for (invalid in listOf(null, "9000", true, 0.0, -1.0, 0.5, Double.NaN, 2_147_483_647.0)) {
+                assertFalse("$invalid", setting.apply(invalid))
+                assertEquals(default, setting.milliseconds)
+            }
+            assertTrue(setting.apply(1_500.0))
+            assertFalse(setting.apply("9000"))
+            assertEquals(1_500L, setting.milliseconds)
+        }
+    }
+
+    @Test
+    fun aPlayThatNeverStartsFailsAtItsTotalLimitPaused() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.playStartTimeoutMs = { 3_000L }
+        rig.pausedOnFirstTrack()
+        rig.a.starts = false
+        rig.delegate.states.clear()
+        supervisorScope {
+            val play = async { rig.orchestrator.play() }
+            runCurrent()
+            assertEquals(AndroidPlaybackOrchestratorState.LOADING, rig.orchestrator.state)
+            assertTrue(rig.orchestrator.playWhenReady)
+            advanceTimeBy(2_999L)
+            runCurrent()
+            assertFalse(play.isCompleted)
+            advanceTimeBy(1L)
+            runCurrent()
+            assertEquals("crossfade_play_start_timeout", this@runTest.code(play))
+        }
+        assertEquals(AndroidPlaybackOrchestratorState.PAUSED, rig.orchestrator.state)
+        assertFalse(rig.orchestrator.playWhenReady)
+        assertFalse(rig.a.playWhenReady)
+        assertTrue(rig.a.failed)
+        assertEquals(listOf(AudioPlayerState.LOADING, AudioPlayerState.PAUSED), rig.delegate.states)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun theDefaultLimitIsEightSeconds() = runTest {
+        val rig = Rig(this)
+        rig.pausedOnFirstTrack()
+        rig.a.starts = false
+        supervisorScope {
+            val play = async { rig.orchestrator.play() }
+            advanceTimeBy(7_999L)
+            runCurrent()
+            assertFalse(play.isCompleted)
+            advanceTimeBy(1L)
+            runCurrent()
+            assertEquals("crossfade_play_start_timeout", this@runTest.code(play))
+        }
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aSlowStartPlaysAndTheNextWaitUsesTheChangedValue() = runTest {
+        val rig = Rig(this)
+        var setting = 5_000L
+        rig.orchestrator.playStartTimeoutMs = { setting }
+        rig.pausedOnFirstTrack()
+        rig.a.starts = false
+        supervisorScope {
+            val play = async { rig.orchestrator.play() }
+            runCurrent()
+            // As on iOS, the wait under way keeps the limit it started with.
+            setting = 1_000L
+            advanceTimeBy(4_000L)
+            runCurrent()
+            assertFalse(play.isCompleted)
+            rig.a.starts = true
+            advanceTimeBy(100L)
+            assertEquals("ok", this@runTest.code(play))
+            assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+            rig.orchestrator.pause()
+            rig.a.starts = false
+            val next = async { rig.orchestrator.play() }
+            advanceTimeBy(999L)
+            runCurrent()
+            assertFalse(next.isCompleted)
+            advanceTimeBy(1L)
+            runCurrent()
+            assertEquals("crossfade_play_start_timeout", this@runTest.code(next))
+        }
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aPlayerErrorDuringTheWaitFailsAtOnce() = runTest {
+        val rig = Rig(this)
+        rig.pausedOnFirstTrack()
+        rig.a.starts = false
+        supervisorScope {
+            val play = async { rig.orchestrator.play() }
+            advanceTimeBy(500L)
+            rig.a.error = "no network"
+            advanceTimeBy(25L)
+            runCurrent()
+            assertTrue(play.isCompleted)
+            assertEquals("crossfade_engine_error", this@runTest.code(play))
+        }
+        assertEquals(AndroidPlaybackOrchestratorState.PAUSED, rig.orchestrator.state)
+        assertFalse(rig.orchestrator.playWhenReady)
+        assertFalse(rig.a.playWhenReady)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aPauseOrStopDuringTheWaitCancelsIt() = runTest {
+        for (stop in listOf(false, true)) {
+            val rig = Rig(this)
+            rig.pausedOnFirstTrack()
+            rig.a.starts = false
+            supervisorScope {
+                val play = async { rig.orchestrator.play() }
+                advanceTimeBy(1_000L)
+                if (stop) rig.orchestrator.stop() else rig.orchestrator.pause()
+                runCurrent()
+                assertEquals("cancelled", this@runTest.code(play))
+            }
+            advanceTimeBy(20_000L)
+            runCurrent()
+            assertEquals(
+                if (stop) AndroidPlaybackOrchestratorState.STOPPED else AndroidPlaybackOrchestratorState.PAUSED,
+                rig.orchestrator.state
+            )
+            assertFalse(rig.orchestrator.playWhenReady)
+            assertFalse(rig.a.failed)
+            rig.orchestrator.release()
+        }
+    }
+
+    @Test
+    fun aSkipOrLoadDuringTheWaitCancelsItAndPlaysTheNewTrack() = runTest {
+        for (load in listOf(false, true)) {
+            val rig = Rig(this)
+            rig.pausedOnFirstTrack()
+            rig.a.starts = false
+            supervisorScope {
+                val play = async { rig.orchestrator.play() }
+                advanceTimeBy(1_000L)
+                val newer = async {
+                    if (load) rig.orchestrator.load(rig.items(1)[0]) else rig.orchestrator.skip(1)
+                }
+                runCurrent()
+                assertEquals("cancelled", this@runTest.code(play))
+                // The newer command waits for its own start, on its own limit.
+                assertEquals(AndroidPlaybackOrchestratorState.LOADING, rig.orchestrator.state)
+                advanceTimeBy(7_500L)
+                runCurrent()
+                assertFalse(newer.isCompleted)
+                rig.a.starts = true
+                advanceTimeBy(25L)
+                assertEquals("ok", this@runTest.code(newer))
+            }
+            assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+            assertTrue(rig.orchestrator.playWhenReady)
+            rig.orchestrator.release()
+        }
+    }
+
+    @Test
+    fun aSkipOrLoadThatNeverStartsEndsPausedOnTheNewTrack() = runTest {
+        for (load in listOf(false, true)) {
+            val rig = Rig(this)
+            rig.orchestrator.setQueue(rig.items(3))
+            rig.orchestrator.play()
+            runCurrent()
+            rig.a.starts = false
+            supervisorScope {
+                val command = async {
+                    if (load) rig.orchestrator.load(rig.items(1)[0]) else rig.orchestrator.skip(1)
+                }
+                advanceTimeBy(8_000L)
+                runCurrent()
+                assertTrue(command.isCompleted)
+                assertEquals("crossfade_play_start_timeout", this@runTest.code(command))
+            }
+            assertEquals(if (load) 0 else 1, rig.orchestrator.currentIndex)
+            assertEquals(AndroidPlaybackOrchestratorState.PAUSED, rig.orchestrator.state)
+            assertFalse(rig.orchestrator.playWhenReady)
+            rig.orchestrator.release()
+        }
+    }
+
+    @Test
+    fun aPlayWhileAlreadyPlayingWaitsForNothing() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(1))
+        rig.orchestrator.play()
+        runCurrent()
+        // The song buffers halfway: a second play must neither wait nor pause it.
+        rig.a.starts = false
+        val play = async { rig.orchestrator.play() }
+        runCurrent()
+        assertTrue(play.isCompleted)
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        assertTrue(rig.a.playWhenReady)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aSeekWaitsForNoStart() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(1))
+        rig.orchestrator.play()
+        runCurrent()
+        rig.a.starts = false
+        val seek = async { rig.orchestrator.seekTo(5_000L) }
+        runCurrent()
+        assertTrue(seek.isCompleted)
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aQueueChangeOrBackendSwitchDuringTheWaitPausesTheLoadedTrack() = runTest {
+        for (switch in listOf(false, true)) {
+            val rig = Rig(this)
+            rig.orchestrator.setQueue(rig.items(2))
+            rig.orchestrator.play()
+            rig.orchestrator.seekTo(5_000L)
+            rig.orchestrator.pause()
+            rig.a.starts = false
+            supervisorScope {
+                val play = async { rig.orchestrator.play() }
+                advanceTimeBy(100L)
+                if (switch) rig.orchestrator.settleActiveTransition()
+                else rig.orchestrator.setQueue(rig.lastItems + rig.items(1))
+                runCurrent()
+                assertEquals("cancelled", this@runTest.code(play))
+            }
+            assertEquals(AndroidPlaybackOrchestratorState.PAUSED, rig.orchestrator.state)
+            assertFalse(rig.orchestrator.playWhenReady)
+            assertFalse(rig.a.playWhenReady)
+            assertEquals(5_000L, rig.orchestrator.positionMs)
+            rig.orchestrator.release()
+        }
+    }
+
+    @Test
+    fun aLostAudioFocusIsAPauseNotATimeout() = runTest {
+        val rig = Rig(this)
+        rig.pausedOnFirstTrack()
+        rig.a.starts = false
+        supervisorScope {
+            val play = async { rig.orchestrator.play() }
+            advanceTimeBy(100L)
+            rig.a.playWhenReady = false // ExoPlayer itself, on a permanent loss.
+            advanceTimeBy(25L)
+            runCurrent()
+            assertTrue(play.isCompleted)
+            assertEquals("cancelled", this@runTest.code(play))
+        }
+        assertEquals(AndroidPlaybackOrchestratorState.PAUSED, rig.orchestrator.state)
+        assertFalse(rig.orchestrator.playWhenReady)
+        assertFalse(rig.a.failed)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aMomentaryFocusLossKeepsThePlayRequest() = runTest {
+        val rig = Rig(this)
+        rig.pausedOnFirstTrack()
+        rig.a.starts = false
+        val play = async { rig.orchestrator.play() }
+        advanceTimeBy(100L)
+        rig.a.suppressed = true
+        advanceTimeBy(25L)
+        runCurrent()
+        assertTrue(play.isCompleted)
+        advanceTimeBy(20_000L)
+        assertTrue(rig.orchestrator.playWhenReady)
+        assertTrue(rig.a.playWhenReady)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aTrackThatAlreadyEndedDidStart() = runTest {
+        val rig = Rig(this)
+        rig.pausedOnFirstTrack()
+        rig.a.starts = false
+        val play = async { rig.orchestrator.play() }
+        advanceTimeBy(100L)
+        rig.a.ended = true
+        advanceTimeBy(25L)
+        runCurrent()
+        assertTrue(play.isCompleted)
+        assertFalse(rig.a.failed)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aPauseThenPlayDuringANaturalAdvanceIsNotUndoneByItsLateTimeout() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(2))
+        rig.orchestrator.play()
+        runCurrent()
+        // The song ends; the next one loads but does not start.
+        rig.a.ended = true
+        rig.a.starts = false
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(1, rig.orchestrator.currentIndex)
+        assertEquals(AndroidPlaybackOrchestratorState.LOADING, rig.orchestrator.state)
+
+        // Between two looks of the wait (25 ms): only its own cancellation can tell it.
+        rig.orchestrator.pause()
+        val play = async { rig.orchestrator.play() }
+        runCurrent()
+        // Past the first wait's limit, within the new one's.
+        advanceTimeBy(7_500L)
+        rig.a.starts = true
+        advanceTimeBy(25L)
+        runCurrent()
+        assertTrue(play.isCompleted)
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        assertTrue(rig.orchestrator.playWhenReady)
+        assertFalse(rig.a.failed)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aNaturalAdvanceThatNeverStartsEndsPaused() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(2))
+        rig.orchestrator.play()
+        runCurrent()
+        rig.a.ended = true
+        rig.a.starts = false
+        advanceTimeBy(9_000L)
+        runCurrent()
+        assertEquals(1, rig.orchestrator.currentIndex)
+        assertEquals(AndroidPlaybackOrchestratorState.PAUSED, rig.orchestrator.state)
+        assertFalse(rig.orchestrator.playWhenReady)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun anIncomingSongThatNeverPlaysLeavesTheOutgoingOneAlone() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.playStartTimeoutMs = { 2_000L }
+        rig.orchestrator.setQueue(rig.items(2))
+        rig.orchestrator.play()
+        runCurrent()
+        rig.delegate.reset()
+        rig.b.starts = false
+        supervisorScope {
+            val fade = async { rig.orchestrator.crossFade(1_000.0, 20.0, 1.0, 0.0) }
+            advanceTimeBy(1_999L)
+            runCurrent()
+            assertFalse(fade.isCompleted)
+            // Nothing is announced before the incoming song plays.
+            assertEquals(0, rig.orchestrator.currentIndex)
+            assertEquals(listOf("scheduled" to null), rig.delegate.crossfades)
+            advanceTimeBy(1L)
+            runCurrent()
+            assertEquals("crossfade_play_start_timeout", this@runTest.code(fade))
+        }
+        assertEquals(listOf("scheduled" to null, "error" to "crossfade_start_failed"), rig.delegate.crossfades)
+        assertEquals(0, rig.orchestrator.currentIndex)
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        assertTrue(rig.orchestrator.playWhenReady)
+        assertTrue(rig.a.playWhenReady)
+        assertEquals(1f, rig.a.currentVolume)
+        assertFalse(rig.b.playWhenReady)
+        // No fade is left behind: a pause keeps the song, and a new fade can be armed.
+        rig.b.starts = true
+        val again = async { rig.orchestrator.crossFade(1_000.0, 20.0, 1.0, 0.0) }
+        runCurrent()
+        assertEquals(1, rig.orchestrator.currentIndex)
+        advanceTimeBy(3_000L)
+        assertEquals("ok", this@runTest.code(again))
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aFailedIncomingSongDoesNotMovePauseToTheOtherPlayer() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        rig.b.starts = false
+        supervisorScope {
+            val fade = async { rig.orchestrator.crossFade(1_000.0, 20.0, 1.0, 0.0) }
+            advanceTimeBy(100L)
+            rig.b.error = "gone"
+            advanceTimeBy(25L)
+            runCurrent()
+            assertEquals("crossfade_engine_error", this@runTest.code(fade))
+        }
+        rig.b.error = null
+        // The outgoing song reaches its end and the next one starts alone on the same player.
+        rig.a.ended = true
+        advanceTimeBy(500L)
+        runCurrent()
+        assertEquals(1, rig.orchestrator.currentIndex)
+        rig.a.position = 7_000L
+        rig.orchestrator.pause()
+        assertEquals(7_000L, rig.orchestrator.positionMs)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aPauseOrSkipDuringTheIncomingWaitCancelsTheFade() = runTest {
+        for (skip in listOf(false, true)) {
+            val rig = Rig(this)
+            rig.orchestrator.setQueue(rig.items(3))
+            rig.orchestrator.play()
+            runCurrent()
+            rig.delegate.reset()
+            rig.b.starts = false
+            supervisorScope {
+                val fade = async { rig.orchestrator.crossFade(1_000.0, 20.0, 1.0, 0.0) }
+                advanceTimeBy(500L)
+                if (skip) rig.orchestrator.skip(2) else rig.orchestrator.pause()
+                runCurrent()
+                assertEquals("cancelled", this@runTest.code(fade))
+            }
+            advanceTimeBy(20_000L)
+            runCurrent()
+            assertEquals(
+                listOf("scheduled" to null, "cancelled" to if (skip) "superseded" else "pause"),
+                rig.delegate.crossfades
+            )
+            assertEquals(if (skip) 2 else 0, rig.orchestrator.currentIndex)
+            assertEquals(
+                if (skip) AndroidPlaybackOrchestratorState.PLAYING_SINGLE else AndroidPlaybackOrchestratorState.PAUSED,
+                rig.orchestrator.state
+            )
+            assertEquals(skip, rig.orchestrator.playWhenReady)
+            rig.orchestrator.release()
+        }
+    }
+
+    @Test
+    fun anOutgoingSongThatEndsDuringTheIncomingWaitCancelsTheFade() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        rig.delegate.reset()
+        rig.b.starts = false
+        supervisorScope {
+            val fade = async { rig.orchestrator.crossFade(1_000.0, 20.0, 1.0, 0.0) }
+            advanceTimeBy(100L)
+            rig.a.ended = true
+            // The next song starts alone, which resets the incoming player.
+            advanceTimeBy(500L)
+            assertEquals("cancelled", this@runTest.code(fade))
+        }
+        assertEquals(listOf("scheduled" to null, "cancelled" to "engine_reset"), rig.delegate.crossfades)
+        assertEquals(1, rig.orchestrator.currentIndex)
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun theFallbackOfAStalledFadeThatNeverStartsEndsPausedWithOneError() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(2))
+        rig.orchestrator.play()
+        runCurrent()
+        rig.delegate.reset()
+        supervisorScope {
+            // The fake's position never moves: the fade falls back to the target alone.
+            val fade = async { rig.orchestrator.crossFade(5_000.0, 20.0, 1.0, 0.0) }
+            advanceTimeBy(1_000L)
+            rig.a.starts = false
+            advanceTimeBy(11_000L)
+            runCurrent()
+            assertEquals("crossfade_play_start_timeout", this@runTest.code(fade))
+        }
+        assertEquals(listOf("incoming_stalled"), rig.delegate.crossfades.filter { it.first == "error" }.map { it.second })
+        assertEquals(AndroidPlaybackOrchestratorState.PAUSED, rig.orchestrator.state)
+        assertFalse(rig.orchestrator.playWhenReady)
+        rig.orchestrator.release()
+    }
+
+    // updateMetadataForTrack: the backend replaces the item, then sets the queue.
+    @Test
+    fun aMetadataUpdateDuringAStartKeepsPlaying() = runTest {
+        val rig = Rig(this)
+        rig.pausedOnFirstTrack()
+        val items = rig.lastItems
+        rig.a.starts = false
+        supervisorScope {
+            val play = async { rig.orchestrator.play() }
+            advanceTimeBy(100L)
+            val replaced = TrackAudioItem(track = items[1].track, type = MediaType.DEFAULT, audioUrl = items[1].audioUrl, title = "New title", duration = 60_000L)
+            rig.orchestrator.setQueue(listOf(items[0], replaced, items[2]))
+            rig.a.starts = true
+            advanceTimeBy(100L)
+            assertEquals("ok", this@runTest.code(play))
+        }
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        assertTrue(rig.orchestrator.playWhenReady)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun theSameQueueDuringAStartKeepsPlaying() = runTest {
+        val rig = Rig(this)
+        rig.pausedOnFirstTrack()
+        rig.a.starts = false
+        supervisorScope {
+            val play = async { rig.orchestrator.play() }
+            advanceTimeBy(100L)
+            rig.orchestrator.setQueue(rig.lastItems)
+            rig.a.starts = true
+            advanceTimeBy(100L)
+            assertEquals("ok", this@runTest.code(play))
+        }
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aMovedOrReplacedTrackDuringAStartPausesAsOnIOS() = runTest {
+        for (move in listOf(false, true)) {
+            val rig = Rig(this)
+            rig.pausedOnFirstTrack()
+            val items = rig.lastItems
+            rig.a.starts = false
+            supervisorScope {
+                val play = async { rig.orchestrator.play() }
+                advanceTimeBy(100L)
+                rig.orchestrator.setQueue(
+                    if (move) listOf(items[0], items[2], items[1]) else listOf(items[0], items[1], rig.items(1)[0])
+                )
+                assertEquals("cancelled", this@runTest.code(play))
+            }
+            assertEquals(AndroidPlaybackOrchestratorState.PAUSED, rig.orchestrator.state)
+            rig.orchestrator.release()
+        }
+    }
+
+    @Test
+    fun aMetadataUpdateDuringTheIncomingWaitKeepsTheFade() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        val items = rig.lastItems
+        rig.b.starts = false
+        supervisorScope {
+            val fade = async { rig.orchestrator.crossFade(1_000.0, 20.0, 1.0, 0.0) }
+            advanceTimeBy(100L)
+            rig.orchestrator.setQueue(listOf(items[0], items[1].copy(title = "New title"), items[2]))
+            rig.b.starts = true
+            advanceTimeBy(100L)
+            runCurrent()
+            assertEquals(1, rig.orchestrator.currentIndex)
+            assertEquals(AndroidPlaybackOrchestratorState.CROSSFADING, rig.orchestrator.state)
+            advanceTimeBy(2_000L)
+            assertEquals("ok", this@runTest.code(fade))
+        }
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aMetadataUpdateDuringAStartShowsTheNewTitle() = runTest {
+        val rig = Rig(this)
+        rig.pausedOnFirstTrack()
+        val items = rig.lastItems
+        rig.a.starts = false
+        supervisorScope {
+            val play = async { rig.orchestrator.play() }
+            advanceTimeBy(100L)
+            rig.orchestrator.setQueue(listOf(items[0].copy(title = "New title"), items[1], items[2]))
+            assertEquals("New title", rig.delegate.lastTitle)
+            rig.a.starts = true
+            advanceTimeBy(100L)
+            assertEquals("ok", this@runTest.code(play))
+        }
+        assertEquals("New title", rig.orchestrator.snapshot().currentItem?.title)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun onceTheIncomingWaitIsOverAMetadataUpdateLoadsTheNextSongAgain() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.playStartTimeoutMs = { 2_000L }
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        val items = rig.lastItems
+        rig.b.starts = false
+        supervisorScope {
+            val fade = async { rig.orchestrator.crossFade(1_000.0, 20.0, 1.0, 0.0) }
+            advanceTimeBy(2_000L)
+            assertEquals("crossfade_play_start_timeout", this@runTest.code(fade))
+        }
+        val renamed = items[1].copy(title = "New title")
+        rig.orchestrator.setQueue(listOf(items[0], renamed, items[2]))
+        runCurrent()
+        assertTrue(rig.b.isPreparedFor(renamed))
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aFadeFromASongWhosePlayerFailedGoesToTheNextSong() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        // The failed outgoing song is not loaded again: that could only delay or stop the fade.
+        rig.a.error = "no network"
+        rig.orchestrator.crossFadePrepare()
+        val fade = async { rig.orchestrator.crossFade(1_000.0, 20.0, 1.0, 0.0) }
+        advanceTimeBy(3_000L)
+        assertEquals("ok", this@runTest.code(fade))
+        assertEquals(1, rig.orchestrator.currentIndex)
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        assertTrue(rig.b.isPlaying)
+        assertEquals("no network", rig.a.error)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aFadeFromAFailedSongWhoseNextSongNeverPlaysLeavesTheStateAlone() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        rig.a.error = "no network"
+        rig.b.starts = false
+        supervisorScope {
+            val fade = async { rig.orchestrator.crossFade(1_000.0, 20.0, 1.0, 0.0) }
+            advanceTimeBy(9_000L)
+            assertEquals("crossfade_play_start_timeout", this@runTest.code(fade))
+        }
+        // Not left loading, which would stop the move to the next song at the end of this one.
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        rig.a.error = null
+        rig.a.ended = true
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(1, rig.orchestrator.currentIndex)
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        rig.orchestrator.release()
+    }
+
+    private class Rig(private val scope: TestScope) {
+        val delegate = Recorder()
+        val a = Engine("engineA") { scope.currentTime }
+        val b = Engine("engineB") { scope.currentTime }
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(scope.backgroundScope, delegate, a, b)
+        var lastItems: List<TrackAudioItem> = emptyList()
+
+        suspend fun pausedOnFirstTrack() {
+            orchestrator.setQueue(items(3))
+            orchestrator.play()
+            orchestrator.pause()
+        }
+
+        fun items(count: Int) = (0 until count).map { index ->
+            TrackAudioItem(
+                track = allocateTrack(),
+                type = MediaType.DEFAULT,
+                audioUrl = "https://example.invalid/$index.mp3",
+                title = "Track $index",
+                duration = 60_000L
+            )
+        }.also { lastItems = it }
+
+        private fun allocateTrack(): Track {
+            val unsafeClass = Class.forName("sun.misc.Unsafe")
+            val field = unsafeClass.getDeclaredField("theUnsafe")
+            field.isAccessible = true
+            val track = unsafeClass.getMethod("allocateInstance", Class::class.java)
+                .invoke(field.get(null), Track::class.java) as Track
+            // A queue id of its own, as a real track has.
+            Track::class.java.getDeclaredField("queueId").apply { isAccessible = true }.setLong(track, nextQueueId++)
+            return track
+        }
+    }
+
+    private class Engine(override val name: String, nowMs: () -> Long) : AndroidCrossfadeEnginePort {
+        private val gate = PlayStartGate(nowMs)
+        private var preparedItem: TrackAudioItem? = null
+        private var generation = 0
+        var position = 0L
+        private var volume = 0f
+
+        /** Whether a player told to play does. */
+        var starts = true
+        var playWhenReady = false
+        var suppressed = false
+        var ended = false
+        var error: String? = null
+        var failed = false
+
+        override val positionMs get() = position
+        override val durationMs get() = preparedItem?.duration ?: 0L
+        override val bufferedMs get() = position
+        override val isReady get() = preparedItem != null && error == null
+        override val isPlaying get() = isReady && starts && playWhenReady && !ended
+        override val playbackState
+            get() = when {
+                ended -> Player.STATE_ENDED
+                preparedItem == null -> Player.STATE_IDLE
+                else -> Player.STATE_READY
+            }
+        override val currentVolume get() = volume
+        override val playerErrorMessage get() = error
+        override fun isPreparedFor(item: TrackAudioItem) = preparedItem === item
+        override suspend fun prepare(item: TrackAudioItem, positionMs: Long, timeoutMs: Long, ticket: PlaybackOperationTicket?) {
+            generation += 1
+            ended = false
+            playWhenReady = false
+            preparedItem = item
+            position = positionMs
+        }
+        override fun play(rate: Float) { playWhenReady = true }
+        override suspend fun awaitPlaying(timeoutMs: Long, ticket: PlaybackOperationTicket) {
+            val started = generation
+            gate.await(
+                timeoutMs,
+                ticket,
+                observe = {
+                    PlayStartObservation(
+                        isCurrent = generation == started,
+                        isPlaying = isPlaying,
+                        hasEnded = ended,
+                        playWhenReady = playWhenReady,
+                        isSuppressed = suppressed,
+                        errorMessage = error,
+                        hasError = error != null
+                    )
+                },
+                onFailed = {
+                    playWhenReady = false
+                    failed = true
+                }
+            )
+        }
+        override fun pause() { playWhenReady = false }
+        override fun reset() {
+            generation += 1
+            preparedItem = null
+            ended = false
+            playWhenReady = false
+            position = 0L
+            volume = 0f
+        }
+        override fun release() = reset()
+        override suspend fun seekTo(positionMs: Long, timeoutMs: Long, ticket: PlaybackOperationTicket?) { position = positionMs }
+        override fun setVolume(value: Float) { volume = value }
+        override fun setRate(value: Float) = Unit
+    }
+
+    private class Recorder : AndroidPlaybackOrchestratorDelegate {
+        val states = mutableListOf<AudioPlayerState>()
+        var lastTitle: String? = null
+        val crossfades = mutableListOf<Pair<String, String?>>()
+        fun reset() { states.clear(); crossfades.clear() }
+        override fun onPlaybackStateChanged(state: AudioPlayerState) { states += state }
+        override fun onActiveTrackChanged(index: Int?, previousIndex: Int?, oldPositionMs: Long, previousItem: TrackAudioItem?) = Unit
+        override fun onQueueEnded(index: Int, positionMs: Long) = Unit
+        override fun onCrossfadeState(
+            state: String, fromIndex: Int, toIndex: Int, elapsedMs: Int?, fromVolume: Float?, toVolume: Float?, errorCode: String?
+        ) { crossfades += state to errorCode }
+        override fun onNowPlayingChanged(index: Int) = Unit
+        override fun onPlaybackError(code: String, message: String?) = fail("No playback error event on iOS: $code")
+        override fun onSnapshotChanged(snapshot: AndroidPlaybackSnapshot) { lastTitle = snapshot.currentItem?.title }
+    }
+
+    private companion object {
+        var nextQueueId = 1L
+    }
+}

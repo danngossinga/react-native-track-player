@@ -3,6 +3,7 @@ package com.doublesymmetry.trackplayer.service
 import com.doublesymmetry.kotlinaudio.models.AudioPlayerState
 import com.doublesymmetry.kotlinaudio.models.QueuedPlayerOptions
 import com.doublesymmetry.kotlinaudio.models.RepeatMode
+import com.doublesymmetry.kotlinaudio.players.KotlinAudioExoPlayerAccess
 import com.doublesymmetry.kotlinaudio.players.QueuedAudioPlayer
 import com.doublesymmetry.trackplayer.model.TrackAudioItem
 import com.doublesymmetry.trackplayer.utils.RejectionException
@@ -149,6 +150,8 @@ internal class KotlinAudioPlaybackBackend(
     private val suspendControlSurface: () -> Unit = {},
     private val resumeControlSurface: suspend (AudioPlayerState) -> Unit = {},
     private val readinessGate: StandardPlaybackReadinessGate,
+    /** The app's `standardSeekTimeoutMs`, read at every seek (no default: the caller passes it). */
+    seekTimeoutMs: () -> Long,
     initiallyAuthoritative: Boolean = false
 ) : AndroidPlaybackBackendRouting {
     override val type = PlaybackBackendType.STANDARD
@@ -158,6 +161,14 @@ internal class KotlinAudioPlaybackBackend(
     private var isAuthoritative = initiallyAuthoritative
     private var disposed = false
     private var playerReleased = false
+
+    private val exoPlayer = KotlinAudioExoPlayerAccess.exoPlayerOf(player)
+    private val seekPlayer = ExoSeekPlayer(exoPlayer, player::prepare)
+    private val seekGate = StandardSeekGate(seekPlayer, seekTimeoutMs)
+
+    init {
+        seekPlayer.watch(seekGate::onPlayerChanged)
+    }
 
     override val queueItems: List<TrackAudioItem>
         get() = queueStore.snapshot()
@@ -218,6 +229,7 @@ internal class KotlinAudioPlaybackBackend(
     }
 
     override suspend fun restore(snapshot: PlaybackBackendSnapshot) {
+        seekGate.cancel()
         transitionGenerationSidecar.restore(snapshot.transitionGeneration)
         val queue = if (isAuthoritative) queueState.authoritative() else queueState.pending()
         val current = player.items.map { it as TrackAudioItem }
@@ -260,6 +272,7 @@ internal class KotlinAudioPlaybackBackend(
 
     override suspend fun beginHandoffQuiescence(): PlaybackBackendSnapshot {
         settleActiveTransition()
+        seekGate.cancel()
         val logicalPlayWhenReady = player.playWhenReady
         val logicalVolume = player.volume
         player.volume = 0f
@@ -280,6 +293,7 @@ internal class KotlinAudioPlaybackBackend(
 
     override suspend fun stopAndMute() {
         if (playerReleased) return
+        seekGate.cancel()
         player.volume = 0f
         player.stop()
     }
@@ -338,8 +352,13 @@ internal class KotlinAudioPlaybackBackend(
             player.play()
         }
     }
-    override fun pause() { player.pause() }
-    override suspend fun seekTo(positionMs: Long) { player.seek(positionMs, TimeUnit.MILLISECONDS) }
+    // As on iOS, a pause, stop, skip, load or new queue ends the seeks under way: cancelled, so
+    // their callers do not wait for a timeout.
+    override fun pause() {
+        seekGate.cancel()
+        player.pause()
+    }
+    override suspend fun seekTo(positionMs: Long) { seekGate.seek(positionMs) }
 
     override suspend fun startTransition(request: PlaybackTransitionRequest) {
         throw RejectionException(
@@ -351,6 +370,7 @@ internal class KotlinAudioPlaybackBackend(
     override suspend fun dispose() {
         if (disposed) return
         disposed = true
+        seekGate.cancel()
         isAuthoritative = false
         if (!playerReleased) player.stop()
         releasePlayer()
@@ -358,6 +378,7 @@ internal class KotlinAudioPlaybackBackend(
 
     private fun releasePlayer() {
         if (playerReleased) return
+        seekPlayer.unwatch()
         onDisposed(player)
         playerReleased = true
     }
@@ -373,6 +394,7 @@ internal class KotlinAudioPlaybackBackend(
     }
 
     override fun remove(indexes: List<Int>) {
+        if (player.currentIndex in indexes) seekGate.cancel()
         player.remove(indexes)
         logicalPlaybackState.onQueueSizeChanged(player.items.size)
         queueStore.replaceWith(player.items.map { it as TrackAudioItem })
@@ -398,6 +420,7 @@ internal class KotlinAudioPlaybackBackend(
     }
 
     override fun replaceQueue(items: List<TrackAudioItem>) {
+        seekGate.cancel()
         player.clear()
         player.add(items)
         logicalPlaybackState.onQueueSizeChanged(items.size)
@@ -405,12 +428,14 @@ internal class KotlinAudioPlaybackBackend(
     }
 
     override fun clearQueue() {
+        seekGate.cancel()
         player.clear()
         logicalPlaybackState.onQueueCleared()
         queueStore.clear()
     }
 
     override suspend fun load(item: TrackAudioItem) {
+        seekGate.cancel()
         runActivatingOperation(publishLogicalActivation = true) { wasIdle ->
             if (wasIdle) selectFirstPhysicalItemIfNeeded()
             player.load(item)
@@ -422,11 +447,13 @@ internal class KotlinAudioPlaybackBackend(
         if (index !in player.items.indices) {
             throw IndexOutOfBoundsException("The track index is out of bounds: $index")
         }
+        seekGate.cancel()
         runActivatingOperation(
             publishLogicalActivation = index == player.currentIndex
         ) { _ -> player.jumpToItem(index) }
     }
     override suspend fun skipToNext() {
+        seekGate.cancel()
         if (logicalPlaybackState.consumeIdleForNext()) {
             try {
                 selectFirstPhysicalItemIfNeeded()
@@ -441,16 +468,20 @@ internal class KotlinAudioPlaybackBackend(
     }
     override suspend fun skipToPrevious() {
         if (logicalPlaybackState.shouldIgnorePrevious()) return
+        seekGate.cancel()
         player.previous()
     }
-    override suspend fun seekBy(offsetMs: Long) { player.seekBy(offsetMs, TimeUnit.MILLISECONDS) }
+    override suspend fun seekBy(offsetMs: Long) { seekGate.seek(player.position + offsetMs) }
     override suspend fun retry() {
         runActivatingOperation(publishLogicalActivation = true) { wasIdle ->
             if (wasIdle) selectFirstPhysicalItemIfNeeded()
             player.prepare()
         }
     }
-    override fun stop() { player.stop() }
+    override fun stop() {
+        seekGate.cancel()
+        player.stop()
+    }
     override fun setVolume(value: Float) { player.volume = value }
     override fun setRate(value: Float) { player.playbackSpeed = value }
     override fun setRepeatMode(value: RepeatMode) {

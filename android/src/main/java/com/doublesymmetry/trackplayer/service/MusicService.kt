@@ -78,6 +78,10 @@ class MusicService : HeadlessJsTaskService() {
     private val prepareTimeout = TimeoutSetting(DEFAULT_PREPARE_TIMEOUT_MS)
     /** The standard backend's readiness wait (`standardReadyTimeoutMs`), read at every activation. */
     private val standardReadyTimeout = TimeoutSetting(DEFAULT_STANDARD_READY_TIMEOUT_MS)
+    /** The crossfade engines' wait for playback to start (`playStartTimeoutMs`), read by every orchestrator. */
+    private val playStartTimeout = TimeoutSetting(DEFAULT_PLAY_START_TIMEOUT_MS)
+    /** The standard backend's wait for a seek (`standardSeekTimeoutMs`), read at every seek. */
+    private val standardSeekTimeout = TimeoutSetting(DEFAULT_STANDARD_SEEK_TIMEOUT_MS)
     private var latestNotificationConfig: NotificationConfig? = null
     private var latestOrchestratedMediaSurfaceConfig: AndroidOrchestratedMediaSurfaceConfig? = null
     private var automaticallyUpdateNotificationMetadata = true
@@ -355,8 +359,9 @@ class MusicService : HeadlessJsTaskService() {
                 }
             }
         )
-        // Reads the service's setting at every load: a later updateOptions reaches every engine.
+        // Read at every load and play: a later updateOptions reaches every engine.
         created.prepareTimeoutMs = { prepareTimeout.milliseconds }
+        created.playStartTimeoutMs = { playStartTimeout.milliseconds }
         Timber.tag("RNTP-Crossfade").d("[XF-ORCH] engine=android-ping-pong")
         return created
     }
@@ -449,6 +454,7 @@ class MusicService : HeadlessJsTaskService() {
                     crossfadeQueue,
                     transitionGenerationSidecar,
                     readinessGate = StandardPlaybackReadinessGate(timeoutMs = { standardReadyTimeout.milliseconds }),
+                    seekTimeoutMs = { standardSeekTimeout.milliseconds },
                     onCommitted = { committed ->
                         if (committed === binding.player) commitStandardPlayerBinding(binding)
                     },
@@ -606,10 +612,16 @@ class MusicService : HeadlessJsTaskService() {
         )
     }
 
-    /** Takes the valid timeouts (`prepareTimeoutMs`, `standardReadyTimeoutMs`) from setup or update options; any other value is ignored. */
+    /**
+     * Takes the valid timeouts (`prepareTimeoutMs`, `playStartTimeoutMs`, `standardReadyTimeoutMs`,
+     * `standardSeekTimeoutMs`) from setup or update options; any other value is ignored, and one
+     * left out keeps its current value.
+     */
     private fun applyTimeouts(options: Bundle?) {
         applyTimeout(options, PREPARE_TIMEOUT_KEY, prepareTimeout)
+        applyTimeout(options, PLAY_START_TIMEOUT_KEY, playStartTimeout)
         applyTimeout(options, STANDARD_READY_TIMEOUT_KEY, standardReadyTimeout)
+        applyTimeout(options, STANDARD_SEEK_TIMEOUT_KEY, standardSeekTimeout)
     }
 
     private fun applyTimeout(options: Bundle?, key: String, setting: TimeoutSetting) {

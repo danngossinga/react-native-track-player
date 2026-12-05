@@ -70,12 +70,22 @@ Added fork surface:
   the next load at once. Left out, the current value is kept. Other options
   left out of an `updateOptions` call (capabilities, progress interval…) are
   reset, so pass it together with your usual options.
-- `playStartTimeoutMs` (iOS crossfade, default 8000: how long playback may take
-  to start), `standardReadyTimeoutMs` (standard backend, default 5000) and
-  `standardSeekTimeoutMs` (iOS standard, default 25000): the player's other
-  waits, with the same rules. A backend switch and the play used to resume after
-  an interruption wait the longer of the load timeout plus 5 s and the
-  play-start timeout plus 2 s (at least 10 s).
+- `playStartTimeoutMs` (crossfade, default 8000: how long playback may take to
+  start), `standardReadyTimeoutMs` (standard backend, default 5000) and
+  `standardSeekTimeoutMs` (standard, default 25000: how long a seek may take):
+  the player's other waits, on iOS and Android, with the same rules. On iOS, a
+  backend switch and the play used to resume after an interruption wait the
+  longer of the load timeout plus 5 s and the play-start timeout plus 2 s (at
+  least 10 s). Known differences, not a complete list:
+  - on Android, a backend switch does not wait for playback to start;
+  - a standard seek ends when AVPlayer says it is done on iOS, once enough audio
+    is buffered at the target on Android;
+  - after a start that failed with a player error, iOS loads the song again on
+    the next play; on Android, play keeps failing on that song until another one
+    is chosen or it is skipped to again (older than these options, to be fixed
+    separately);
+  - after a plain start timeout, iOS loads the song again on the next play;
+    Android only waits again.
 - `crossFadePrepare(previous?, seekTo?)` prepares the alternate native player.
 - `crossFade(fadeDuration?, fadeInterval?, fadeToVolume?, waitUntil?)` performs
   the two-player overlap transition.
