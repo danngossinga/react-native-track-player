@@ -1112,6 +1112,74 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         orchestrator.pause()
     }
 
+    /// Time to sound (2026-12-06): a track the queue prepared and left paused starts from that
+    /// item on play, as on Android, instead of being loaded a second time.
+    func test_realOrchestratorPlayStartsFreshlyPreparedItemWithoutReloading() throws {
+        let fixtureURL = try bundledAudioURL()
+        let track = makeTrack(id: "prepared-then-played", url: fixtureURL, duration: 28.2)
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.replaceQueue([track])
+
+        let loaded = expectation(description: "track prepared paused")
+        let loadResult = ObjectBox<Result<Void, Error>>()
+        orchestrator.skip(to: 0) {
+            loadResult.value = $0
+            loaded.fulfill()
+        }
+        wait(for: [loaded], timeout: 10)
+        if case .failure(let error) = try XCTUnwrap(loadResult.value) {
+            XCTFail("real orchestrator failed to prepare: \(error)")
+        }
+        XCTAssertEqual(orchestrator.state, .paused)
+        XCTAssertFalse(orchestrator.playWhenReady)
+        XCTAssertEqual(orchestrator.activeLoadCount, 1)
+
+        let played = expectation(description: "prepared item playing")
+        let playResult = ObjectBox<Result<Void, Error>>()
+        orchestrator.play {
+            playResult.value = $0
+            played.fulfill()
+        }
+        wait(for: [played], timeout: 10)
+        if case .failure(let error) = try XCTUnwrap(playResult.value) {
+            XCTFail("real orchestrator failed to play the prepared item: \(error)")
+        }
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+        XCTAssertTrue(orchestrator.playWhenReady)
+        XCTAssertEqual(orchestrator.activeLoadCount, 1, "play must not load the prepared track again")
+        orchestrator.pause()
+    }
+
+    /// A system event (interruption, route change, media reset) while the track waits paused
+    /// keeps the reload that recovers a stale item (lock-screen pause fix).
+    func test_realOrchestratorPlayAfterSystemEventReloadsPreparedItem() throws {
+        let fixtureURL = try bundledAudioURL()
+        let track = makeTrack(id: "prepared-then-interrupted", url: fixtureURL, duration: 28.2)
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.replaceQueue([track])
+
+        let loaded = expectation(description: "track prepared paused")
+        orchestrator.skip(to: 0) { _ in loaded.fulfill() }
+        wait(for: [loaded], timeout: 10)
+        XCTAssertEqual(orchestrator.activeLoadCount, 1)
+
+        orchestrator.checkpointForSystemEvent("audioRouteChange")
+
+        let played = expectation(description: "reloaded item playing")
+        let playResult = ObjectBox<Result<Void, Error>>()
+        orchestrator.play {
+            playResult.value = $0
+            played.fulfill()
+        }
+        wait(for: [played], timeout: 10)
+        if case .failure(let error) = try XCTUnwrap(playResult.value) {
+            XCTFail("real orchestrator failed to play after the system event: \(error)")
+        }
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+        XCTAssertEqual(orchestrator.activeLoadCount, 2, "a system event keeps the recovery reload")
+        orchestrator.pause()
+    }
+
     func test_explicitPrepareReusesReadyStandbyButHonorsDifferentPositionAndTarget() throws {
         let url = try bundledAudioURL()
         let preloaded = expectation(description: "automatic standby preload finished")
