@@ -89,6 +89,11 @@ final class IOSCrossfadeEngine {
     /// AVPlayer reads a forward buffer of 0 as "choose for me", which buffers more, not less: a
     /// `playBuffer` of 0 asks for this smallest positive value instead.
     static let smallestStartBufferSeconds: Double = 0.1
+
+    /// The forward buffer an item loads with: the app's `playBuffer`, at least the smallest one.
+    static func startForwardBufferSeconds(playBuffer: Double) -> Double {
+        return max(playBuffer, smallestStartBufferSeconds)
+    }
     private let player = AVPlayer()
     private var pendingAsset: AVURLAsset?
     private var itemStatusObservation: NSKeyValueObservation?
@@ -104,8 +109,8 @@ final class IOSCrossfadeEngine {
         self.name = name
         // Start rule (same on Android): a track starts once `playBuffer` seconds have arrived, not
         // when AVPlayer judges it "likely to keep up" (which waited for two 4 s segments). Each
-        // load turns the wait off and the first `.playing` turns it back on, so a stall later in
-        // the song is still handled by AVPlayer (see `settleAfterStart`).
+        // load asks only for the start buffer until ready and turns the wait off until the first
+        // `.playing`, so a stall later in the song is still handled by AVPlayer (`settleAfterStart`).
         player.automaticallyWaitsToMinimizeStalling = false
         player.actionAtItemEnd = .pause
         player.volume = 0
@@ -152,13 +157,13 @@ final class IOSCrossfadeEngine {
         return player.currentItem?.status == .readyToPlay
     }
 
-    /// The current item's forward buffer (s), nil without an item: the start buffer until the
-    /// track plays, then `playingForwardBufferSeconds`. Read by tests of the start rule.
+    /// The current item's forward buffer (s), nil without an item: the start buffer while it
+    /// loads, then `playingForwardBufferSeconds` once ready. Read by tests of the start rule.
     var forwardBufferSeconds: Double? {
         return player.currentItem?.preferredForwardBufferDuration
     }
 
-    /// Whether AVPlayer waits to minimize stalling: off until the track plays, then on.
+    /// Whether AVPlayer waits to minimize stalling: off from each load until the track plays.
     var waitsToMinimizeStalling: Bool {
         return player.automaticallyWaitsToMinimizeStalling
     }
@@ -213,7 +218,7 @@ final class IOSCrossfadeEngine {
                 let item = AVPlayerItem(asset: asset)
                 // Until it plays, the item only asks for the start buffer: AVPlayer reports the
                 // item ready once that much has arrived instead of filling its playing buffer.
-                item.preferredForwardBufferDuration = max(self.playBufferSeconds(), Self.smallestStartBufferSeconds)
+                item.preferredForwardBufferDuration = Self.startForwardBufferSeconds(playBuffer: self.playBufferSeconds())
                 self.player.automaticallyWaitsToMinimizeStalling = false
                 item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
                 self.pendingAsset = nil
@@ -236,6 +241,10 @@ final class IOSCrossfadeEngine {
                             case .success:
                                 self.preroll(generation: currentGeneration) { result in
                                     if case .success = result {
+                                        // Readiness came on the start buffer; from here the item
+                                        // fills its playing buffer, so a standby track waiting for
+                                        // its crossfade preloads as much as before.
+                                        item.preferredForwardBufferDuration = Self.playingForwardBufferSeconds
                                         self.state = .ready
                                         IOSPlaybackLog.log("\(self.name) prepare end duration=\(self.duration) buffered=\(self.bufferedPosition)")
                                     }
@@ -289,31 +298,31 @@ final class IOSCrossfadeEngine {
         state = .playing
     }
 
-    /// Once the track really plays, gives it back its playing buffer and AVPlayer's stall
-    /// protection (wait until likely to keep up after a stall). Done on the first `.playing` rather
-    /// than at `play`, because with the wait on AVPlayer would hold the start for its own buffer.
+    /// Once the track really plays, gives it back AVPlayer's stall protection (wait until likely
+    /// to keep up after a stall). Done on the first `.playing` rather than at `play`, because with
+    /// the wait on AVPlayer would hold the start for its own buffer.
     private func settleAfterStart(generation: Int) {
         startSettleObservation?.invalidate()
         startSettleObservation = nil
-        func settle() {
-            startSettleObservation?.invalidate()
-            startSettleObservation = nil
-            player.currentItem?.preferredForwardBufferDuration = Self.playingForwardBufferSeconds
-            player.automaticallyWaitsToMinimizeStalling = true
-            IOSPlaybackLog.log("\(name) started, playing buffer \(Self.playingForwardBufferSeconds)s")
-        }
         if player.timeControlStatus == .playing {
-            settle()
+            settleStallWait()
             return
         }
         startSettleObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observedPlayer, _ in
             DispatchQueue.main.async {
                 guard let self = self, self.generation == generation, self.startSettleObservation != nil else { return }
                 if observedPlayer.timeControlStatus == .playing {
-                    settle()
+                    self.settleStallWait()
                 }
             }
         }
+    }
+
+    private func settleStallWait() {
+        startSettleObservation?.invalidate()
+        startSettleObservation = nil
+        player.automaticallyWaitsToMinimizeStalling = true
+        IOSPlaybackLog.log("\(name) started, stall wait on")
     }
 
     func pause() {
