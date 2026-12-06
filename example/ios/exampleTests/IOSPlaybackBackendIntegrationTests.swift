@@ -1189,6 +1189,7 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         if case .failure(let error) = try XCTUnwrap(prepareResult.value) {
             XCTFail("engine failed to prepare: \(error)")
         }
+        XCTAssertEqual(engine.loadForwardBufferSeconds, 1.5, "the item loads on the start buffer")
         // Prepared but not played (a standby track): playing buffer, no stall wait yet.
         XCTAssertEqual(engine.forwardBufferSeconds, IOSCrossfadeEngine.playingForwardBufferSeconds)
         XCTAssertFalse(engine.waitsToMinimizeStalling)

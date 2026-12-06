@@ -89,8 +89,9 @@ Added fork surface:
 - `playBuffer` (crossfade, setup only, default 2.5 s on iOS and Android): the
   start rule. A track starts once this much audio has arrived (with 4 s
   segments, the first segment) instead of when the player judges it "likely to
-  keep up"; once it plays, the player keeps its usual buffer (6 s ahead on iOS,
-  ExoPlayer's defaults on Android) and its stall protection.
+  keep up"; once the track is ready it fills its usual buffer (6 s ahead on
+  iOS, ExoPlayer's defaults on Android) and once it plays the stall protection
+  is back.
 - `crossFadePrepare(previous?, seekTo?)` prepares the alternate native player.
 - `crossFade(fadeDuration?, fadeInterval?, fadeToVolume?, waitUntil?)` performs
   the two-player overlap transition.

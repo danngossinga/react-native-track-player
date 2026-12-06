@@ -40,8 +40,8 @@ export interface PlayerOptions {
    *
    * Standard backend: Android only. Crossfade backend (iOS and Android, setup
    * only): a track starts once this much audio has arrived (with 4 s segments,
-   * the first segment); once it plays, the player keeps its usual buffer and
-   * stall protection.
+   * the first segment); then it fills its usual buffer, and once it plays the
+   * stall protection is back.
    *
    * @default 2.5
    */

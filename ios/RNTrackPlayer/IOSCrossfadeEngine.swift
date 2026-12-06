@@ -163,6 +163,9 @@ final class IOSCrossfadeEngine {
         return player.currentItem?.preferredForwardBufferDuration
     }
 
+    /// The forward buffer the last item was loaded with (the start buffer). Read by tests.
+    private(set) var loadForwardBufferSeconds: Double?
+
     /// Whether AVPlayer waits to minimize stalling: off from each load until the track plays.
     var waitsToMinimizeStalling: Bool {
         return player.automaticallyWaitsToMinimizeStalling
@@ -216,9 +219,10 @@ final class IOSCrossfadeEngine {
                 }
 
                 let item = AVPlayerItem(asset: asset)
-                // Until it plays, the item only asks for the start buffer: AVPlayer reports the
+                // Until it is ready, the item only asks for the start buffer: AVPlayer reports the
                 // item ready once that much has arrived instead of filling its playing buffer.
                 item.preferredForwardBufferDuration = Self.startForwardBufferSeconds(playBuffer: self.playBufferSeconds())
+                self.loadForwardBufferSeconds = item.preferredForwardBufferDuration
                 self.player.automaticallyWaitsToMinimizeStalling = false
                 item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
                 self.pendingAsset = nil
