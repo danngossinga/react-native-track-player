@@ -104,12 +104,13 @@ internal class AndroidPlaybackOrchestrator private constructor(
         scope: CoroutineScope,
         audioContentType: Int,
         handleAudioFocus: Boolean,
+        playBufferMs: Int,
         delegate: AndroidPlaybackOrchestratorDelegate
     ) : this(
         scope,
         delegate,
-        AndroidCrossfadeEngine(context, "engineA", audioContentType, handleAudioFocus),
-        AndroidCrossfadeEngine(context, "engineB", audioContentType, handleAudioFocus)
+        AndroidCrossfadeEngine(context, "engineA", audioContentType, handleAudioFocus, playBufferMs),
+        AndroidCrossfadeEngine(context, "engineB", audioContentType, handleAudioFocus, playBufferMs)
     )
 
     private var activeEngine = engineA

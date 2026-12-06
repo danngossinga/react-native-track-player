@@ -38,7 +38,10 @@ export interface PlayerOptions {
    * Duration of media in seconds that must be buffered for playback to start or
    * resume following a user action such as a seek.
    *
-   * Supported on Android only.
+   * Standard backend: Android only. Crossfade backend (iOS and Android, setup
+   * only): a track starts once this much audio has arrived (with 4 s segments,
+   * the first segment); once it plays, the player keeps its usual buffer and
+   * stall protection.
    *
    * @default 2.5
    */
