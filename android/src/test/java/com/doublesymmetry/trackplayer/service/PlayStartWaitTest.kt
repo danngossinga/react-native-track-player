@@ -692,6 +692,35 @@ class PlayStartWaitTest {
         rig.orchestrator.release()
     }
 
+    // Time to sound (2026-12-07): a tap on the next song, already preloaded on the standby
+    // player, reset both players and loaded it again (about 100 ms on the emulator). The ready
+    // standby now becomes the active player, as at the end of a crossfade, with no new load.
+    @Test
+    fun aSkipToThePreloadedSongPlaysItWithoutLoadingItAgain() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        assertTrue("The next song is preloaded.", rig.b.isPreparedFor(rig.lastItems[1]))
+        val loadsBefore = rig.a.prepares + rig.b.prepares
+        rig.orchestrator.skip(1)
+        runCurrent()
+        assertEquals(loadsBefore, rig.a.prepares + rig.b.prepares - 1)
+        assertTrue("The preloaded player plays the song.", rig.b.isPlaying)
+        assertFalse(rig.a.playWhenReady)
+        assertEquals(1, rig.orchestrator.currentIndex)
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        // The outgoing player now preloads the song after it.
+        assertTrue(rig.a.isPreparedFor(rig.lastItems[2]))
+
+        // A song the standby does not hold loads as before.
+        rig.orchestrator.skip(0)
+        runCurrent()
+        assertTrue(rig.b.isPlaying || rig.a.isPlaying)
+        assertEquals(0, rig.orchestrator.currentIndex)
+        rig.orchestrator.release()
+    }
+
     private class Rig(private val scope: TestScope) {
         val delegate = Recorder()
         val a = Engine("engineA") { scope.currentTime }
@@ -741,6 +770,8 @@ class PlayStartWaitTest {
         var ended = false
         var error: String? = null
         var failed = false
+        /** How many times this player loaded a song. */
+        var prepares = 0
 
         override val positionMs get() = position
         override val durationMs get() = preparedItem?.duration ?: 0L
@@ -758,6 +789,7 @@ class PlayStartWaitTest {
         override fun isPreparedFor(item: TrackAudioItem) = preparedItem === item
         override suspend fun prepare(item: TrackAudioItem, positionMs: Long, timeoutMs: Long, ticket: PlaybackOperationTicket?) {
             generation += 1
+            prepares += 1
             ended = false
             playWhenReady = false
             preparedItem = item

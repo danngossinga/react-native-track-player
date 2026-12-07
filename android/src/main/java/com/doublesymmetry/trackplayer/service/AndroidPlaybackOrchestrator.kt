@@ -1027,8 +1027,16 @@ internal class AndroidPlaybackOrchestrator private constructor(
         preloadJob?.cancelAndJoin()
         ticket?.ensureActive()
         preloadTargetIndex = null
-        activeEngine.reset()
-        standbyEngine.reset()
+        // The standby engine may already hold this song, ready at its start: preloaded as the next
+        // song, or prepared for a crossfade. A tap on that song used to reset both engines and load
+        // it again from nothing (time to sound, 2026-12-07: about 100 ms on the emulator, plus the
+        // LOADING work around it). The ready engine becomes the active one, as at the end of a
+        // crossfade; anything else loads as before.
+        val reusesStandby = promotePreparedStandby(index, positionMs)
+        if (!reusesStandby) {
+            activeEngine.reset()
+            standbyEngine.reset()
+        }
         currentIndex = index
         nowPlayingOverride = null
         setState(AndroidPlaybackOrchestratorState.LOADING)
@@ -1037,8 +1045,10 @@ internal class AndroidPlaybackOrchestrator private constructor(
         }
         delegate.onNowPlayingChanged(index)
         notifySnapshotChanged()
-        activeEngine.prepare(queue[index], positionMs, timeoutMs = prepareTimeoutMs(), ticket = ticket)
-        ticket?.ensureActive()
+        if (!reusesStandby) {
+            activeEngine.prepare(queue[index], positionMs, timeoutMs = prepareTimeoutMs(), ticket = ticket)
+            ticket?.ensureActive()
+        }
         activeEngine.setVolume(if (playWhenReady) volume else 0f)
         if (playWhenReady) {
             activeEngine.play(rate)
@@ -1049,6 +1059,24 @@ internal class AndroidPlaybackOrchestrator private constructor(
         }
         notifySnapshotChanged()
         preloadNextIfPossible()
+    }
+
+    /**
+     * Makes the standby engine the active one when it already holds the song at [index], ready at
+     * [positionMs] (a finished preload or crossfade preparation; callers have joined the preload
+     * first). The previous active engine is reset and becomes the standby. Answers whether that
+     * happened.
+     */
+    private fun promotePreparedStandby(index: Int, positionMs: Long): Boolean {
+        val item = queue.getOrNull(index) ?: return false
+        if (!standbyEngine.isPreparedFor(item) || !standbyEngine.isReady || standbyEngine.isPlaying) return false
+        if (abs(standbyEngine.positionMs - positionMs) > PREPARED_POSITION_TOLERANCE_MS) return false
+        val outgoingEngine = activeEngine
+        outgoingEngine.reset()
+        activeEngine = standbyEngine
+        standbyEngine = outgoingEngine
+        androidXfadeLog("skip reuses prepared standby index=$index engine=${activeEngine.name}")
+        return true
     }
 
     private suspend fun ensureActivePrepared(

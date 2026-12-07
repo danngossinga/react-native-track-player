@@ -207,6 +207,8 @@ final class IOSPlaybackOrchestrator {
     /// How many times a track was loaded into the active engine (`loadIndex`). Read by tests
     /// to prove a play reuses an item already prepared instead of loading it again.
     private(set) var activeLoadCount = 0
+    /// How many skips started the ready standby engine instead of loading (read by tests).
+    private(set) var preparedStandbyPromotionCount = 0
 
     var isEndObservationScheduled: Bool {
         return endObserverWorkItem != nil
@@ -1123,11 +1125,16 @@ final class IOSPlaybackOrchestrator {
         let track = queue[index]
         state = .loading
         emitStateIfNeeded()
-        resetEngines()
+        // The standby engine may already hold this song, ready at its start: preloaded as the next
+        // song, or prepared for a crossfade. A tap on that song used to reset both engines and load
+        // it again from nothing (time to sound, 2026-12-07: about 145 ms on the simulator). The
+        // ready engine becomes the active one, as at the end of a crossfade; anything else loads.
+        let reusesStandby = promotePreparedStandby(for: index, position: position)
+        if !reusesStandby { resetEngines() }
         activeEngineIndex = index
         activeEngine.setVolume(autoPlay ? volume : 0)
 
-        activeEngine.prepare(track: track, position: position) { [weak self] result in
+        let onPrepared: (Result<Void, Error>) -> Void = { [weak self] result in
             guard let self = self,
                   self.runId == currentRunId,
                   self.operationRegistry.isCurrent(ticket) else { return }
@@ -1210,6 +1217,35 @@ final class IOSPlaybackOrchestrator {
                 completionGate.resolve(.failure(error))
             }
         }
+        if reusesStandby {
+            // Already prepared: continue as a finished prepare would, on the next main-queue turn
+            // like the engines' own completions, so the caller's ticket is fully set up first.
+            DispatchQueue.main.async { onPrepared(.success(())) }
+        } else {
+            activeEngine.prepare(track: track, position: position, completion: onPrepared)
+        }
+    }
+
+    /**
+     * Makes the standby engine the active one when it already holds the song at `index`, ready at
+     * `position` and not playing (a preload or a crossfade preparation). The previous active engine
+     * is reset and becomes the standby. Answers whether that happened.
+     */
+    private func promotePreparedStandby(for index: Int, position: Double) -> Bool {
+        crossfadeMutationLock.lock()
+        defer { crossfadeMutationLock.unlock() }
+        guard standbyEngineIndex == index,
+              standbyEngine.state == .ready, standbyEngine.isReady,
+              abs(standbyEngine.currentTime - position) <= Self.preparedPositionToleranceSeconds else { return false }
+        standbyPreparationGeneration += 1
+        let outgoingEngine = activeEngine
+        outgoingEngine.reset()
+        activeEngine = standbyEngine
+        standbyEngine = outgoingEngine
+        standbyEngineIndex = nil
+        preparedStandbyPromotionCount += 1
+        IOSPlaybackLog.log("skip reuses prepared standby index=\(index)")
+        return true
     }
 
     private func startCrossfade(

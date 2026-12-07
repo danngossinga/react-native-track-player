@@ -1299,6 +1299,52 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertEqual(preparations, 3, "Previous-track preparation must still select the other track")
     }
 
+    /// Time to sound (2026-12-07): a tap on the next song, already preloaded on the standby
+    /// engine, reset both engines and loaded it again (about 145 ms on the simulator). The ready
+    /// standby now becomes the active engine and plays, with no new load; another song loads.
+    func test_skipToThePreloadedSongPlaysTheReadyStandbyWithoutLoadingAgain() throws {
+        let url = try bundledAudioURL()
+        let preloaded = expectation(description: "automatic standby preload finished")
+        var preparations = 0
+        let orchestrator = IOSPlaybackOrchestrator(standbyPrepareOperation: { engine, track, position, completion in
+            preparations += 1
+            let first = preparations == 1
+            engine.prepare(track: track, position: position) { result in
+                completion(result)
+                if first { DispatchQueue.main.async { preloaded.fulfill() } }
+            }
+        })
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        orchestrator.replaceQueue((0..<3).map { makeTrack(id: "skip-reuse-\($0)", url: url, duration: 28.2) }, currentIndex: 0)
+        let playing = expectation(description: "first song playing")
+        orchestrator.play { result in
+            if case .failure(let error) = result { XCTFail("Playback failed: \(error)") }
+            playing.fulfill()
+        }
+        wait(for: [playing, preloaded], timeout: 10)
+
+        let skipped = expectation(description: "skip to the preloaded song")
+        orchestrator.skip(to: 1) { result in
+            if case .failure(let error) = result { XCTFail("Skip failed: \(error)") }
+            skipped.fulfill()
+        }
+        wait(for: [skipped], timeout: 10)
+        XCTAssertEqual(orchestrator.preparedStandbyPromotionCount, 1)
+        XCTAssertEqual(orchestrator.currentIndex, 1)
+        XCTAssertTrue(orchestrator.playWhenReady)
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+
+        let back = expectation(description: "skip to a song the standby does not hold")
+        orchestrator.skip(to: 0) { result in
+            if case .failure(let error) = result { XCTFail("Skip failed: \(error)") }
+            back.fulfill()
+        }
+        wait(for: [back], timeout: 10)
+        XCTAssertEqual(orchestrator.preparedStandbyPromotionCount, 1, "A song the standby does not hold loads as before")
+        XCTAssertEqual(orchestrator.currentIndex, 0)
+    }
+
     func test_realOrchestratorQueueSyncPromotesRetainedIncomingCrossfadeTrack() throws {
         let fixtureURL = try bundledAudioURL()
         let outgoing = makeTrack(id: "crossfade-outgoing", url: fixtureURL, duration: 28.2)
