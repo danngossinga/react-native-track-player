@@ -725,6 +725,17 @@ final class IOSPlaybackOrchestrator {
     }
 
     func skip(to index: Int, initialTime: Double = -1, completion: ((Result<Void, Error>) -> Void)? = nil) {
+        skip(to: index, initialTime: initialTime, reusePreparedStandby: true, completion: completion)
+    }
+
+    /// `reusePreparedStandby`: a skip asked for (the fan's tap, next, previous) may start the song
+    /// the standby engine already holds; the natural advance at a song's end loads, as on Android.
+    private func skip(
+        to index: Int,
+        initialTime: Double,
+        reusePreparedStandby: Bool,
+        completion: ((Result<Void, Error>) -> Void)?
+    ) {
         guard queue.indices.contains(index) else {
             completion?(.failure(makeError("index_out_of_bounds", "The track index is out of bounds.")))
             return
@@ -737,7 +748,13 @@ final class IOSPlaybackOrchestrator {
         cancelAllWork()
         state = .skipping
         emitStateIfNeeded()
-        loadIndex(index, position: max(0, initialTime), autoPlay: wasPlaying, completion: completion)
+        loadIndex(
+            index,
+            position: max(0, initialTime),
+            autoPlay: wasPlaying,
+            reusePreparedStandby: reusePreparedStandby,
+            completion: completion
+        )
     }
 
     func skipToNext(initialTime: Double = -1, completion: ((Result<Void, Error>) -> Void)? = nil) {
@@ -1098,6 +1115,7 @@ final class IOSPlaybackOrchestrator {
         _ index: Int,
         position: Double,
         autoPlay: Bool,
+        reusePreparedStandby: Bool = false,
         completion: ((Result<Void, Error>) -> Void)?
     ) {
         guard queue.indices.contains(index) else {
@@ -1117,7 +1135,6 @@ final class IOSPlaybackOrchestrator {
             )))
         }
         runId += 1
-        activeLoadCount += 1
         let currentRunId = runId
         let lastIndex = currentIndex >= 0 ? currentIndex : nil
         let lastPosition = currentTime
@@ -1125,12 +1142,16 @@ final class IOSPlaybackOrchestrator {
         let track = queue[index]
         state = .loading
         emitStateIfNeeded()
-        // The standby engine may already hold this song, ready at its start: preloaded as the next
-        // song, or prepared for a crossfade. A tap on that song used to reset both engines and load
-        // it again from nothing (time to sound, 2026-12-07: about 145 ms on the simulator). The
-        // ready engine becomes the active one, as at the end of a crossfade; anything else loads.
-        let reusesStandby = promotePreparedStandby(for: index, position: position)
-        if !reusesStandby { resetEngines() }
+        // On a skip asked for, the standby engine may already hold this song, ready at its start:
+        // preloaded as the next song, or prepared for a crossfade. A tap on that song used to reset
+        // both engines and load it again from nothing (time to sound, 2026-12-07: about 145 ms on
+        // the simulator). The ready engine becomes the active one, as at the end of a crossfade;
+        // anything else loads (and counts as a load).
+        let reusesStandby = reusePreparedStandby && promotePreparedStandby(for: index, position: position)
+        if !reusesStandby {
+            activeLoadCount += 1
+            resetEngines()
+        }
         activeEngineIndex = index
         activeEngine.setVolume(autoPlay ? volume : 0)
 
@@ -1228,14 +1249,16 @@ final class IOSPlaybackOrchestrator {
 
     /**
      * Makes the standby engine the active one when it already holds the song at `index`, ready at
-     * `position` and not playing (a preload or a crossfade preparation). The previous active engine
-     * is reset and becomes the standby. Answers whether that happened.
+     * `position` and not told to play (a preload or a crossfade preparation; a fade whose incoming
+     * engine was started is excluded, since that engine is no longer paused). The previous active
+     * engine is reset and becomes the standby. Answers whether that happened.
      */
     private func promotePreparedStandby(for index: Int, position: Double) -> Bool {
         crossfadeMutationLock.lock()
         defer { crossfadeMutationLock.unlock() }
         guard standbyEngineIndex == index,
               standbyEngine.state == .ready, standbyEngine.isReady,
+              standbyEngine.timeControlStatus == .paused,
               abs(standbyEngine.currentTime - position) <= Self.preparedPositionToleranceSeconds else { return false }
         standbyPreparationGeneration += 1
         let outgoingEngine = activeEngine
@@ -1851,7 +1874,7 @@ final class IOSPlaybackOrchestrator {
         let total = duration
         if total > 0 && currentTime >= max(0, total - 0.15) {
             if let next = nextIndex(after: currentIndex) {
-                skip(to: next, initialTime: 0) { _ in }
+                skip(to: next, initialTime: 0, reusePreparedStandby: false) { _ in }
             } else {
                 state = .ended
                 emitStateIfNeeded()

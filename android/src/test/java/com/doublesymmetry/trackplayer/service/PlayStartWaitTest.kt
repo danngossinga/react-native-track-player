@@ -183,7 +183,10 @@ class PlayStartWaitTest {
         for (load in listOf(false, true)) {
             val rig = Rig(this)
             rig.pausedOnFirstTrack()
+            // Neither player starts: a skip to the next song plays it on the standby player, which
+            // already holds it (time to sound, 2026-12-07).
             rig.a.starts = false
+            rig.b.starts = false
             supervisorScope {
                 val play = async { rig.orchestrator.play() }
                 advanceTimeBy(1_000L)
@@ -198,6 +201,7 @@ class PlayStartWaitTest {
                 runCurrent()
                 assertFalse(newer.isCompleted)
                 rig.a.starts = true
+                rig.b.starts = true
                 advanceTimeBy(25L)
                 assertEquals("ok", this@runTest.code(newer))
             }
@@ -214,7 +218,10 @@ class PlayStartWaitTest {
             rig.orchestrator.setQueue(rig.items(3))
             rig.orchestrator.play()
             runCurrent()
+            // Neither player starts: the skip plays the next song on the standby player, which
+            // already holds it (time to sound, 2026-12-07).
             rig.a.starts = false
+            rig.b.starts = false
             supervisorScope {
                 val command = async {
                     if (load) rig.orchestrator.load(rig.items(1)[0]) else rig.orchestrator.skip(1)
@@ -705,7 +712,8 @@ class PlayStartWaitTest {
         val loadsBefore = rig.a.prepares + rig.b.prepares
         rig.orchestrator.skip(1)
         runCurrent()
-        assertEquals(loadsBefore, rig.a.prepares + rig.b.prepares - 1)
+        // One load only: the outgoing player (a) preloading song 2, nothing for song 1.
+        assertEquals(loadsBefore + 1, rig.a.prepares + rig.b.prepares)
         assertTrue("The preloaded player plays the song.", rig.b.isPlaying)
         assertFalse(rig.a.playWhenReady)
         assertEquals(1, rig.orchestrator.currentIndex)
@@ -713,10 +721,16 @@ class PlayStartWaitTest {
         // The outgoing player now preloads the song after it.
         assertTrue(rig.a.isPreparedFor(rig.lastItems[2]))
 
-        // A song the standby does not hold loads as before.
+        // A song the standby does not hold (it now holds the song after the new one) loads.
+        val loadsOnA = rig.a.prepares
+        val loadsOnB = rig.b.prepares
         rig.orchestrator.skip(0)
         runCurrent()
-        assertTrue(rig.b.isPlaying || rig.a.isPlaying)
+        // The active player (b) loads song 0, then the standby (a) preloads song 1.
+        assertEquals(loadsOnB + 1, rig.b.prepares)
+        assertTrue(rig.b.isPreparedFor(rig.lastItems[0]))
+        assertTrue(rig.b.isPlaying)
+        assertEquals(loadsOnA + 1, rig.a.prepares)
         assertEquals(0, rig.orchestrator.currentIndex)
         rig.orchestrator.release()
     }

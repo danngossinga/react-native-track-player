@@ -574,8 +574,18 @@ internal class AndroidPlaybackOrchestrator private constructor(
         if (index !in queue.indices) {
             throw RejectionException("The track index is out of bounds.", "index_out_of_bounds")
         }
-        cancelCrossfade("skip", promoteIncoming = false)
-        startTrackAt(index, 0L, emitTrackChange = true, oldPositionMs = activeEngine.positionMs, ticket = ticket)
+        // A fade that is only armed (waiting for its start position) has not touched the standby
+        // player yet, so a song prepared there stays usable, as on iOS.
+        val fadeOnlyArmed = scheduledCrossfadeStartNow != null
+        cancelCrossfade("skip", promoteIncoming = false, keepStandby = fadeOnlyArmed)
+        startTrackAt(
+            index,
+            0L,
+            emitTrackChange = true,
+            oldPositionMs = activeEngine.positionMs,
+            ticket = ticket,
+            reusePreparedStandby = true
+        )
     }
 
     suspend fun skipToNext() {
@@ -1017,7 +1027,8 @@ internal class AndroidPlaybackOrchestrator private constructor(
         positionMs: Long,
         emitTrackChange: Boolean,
         oldPositionMs: Long,
-        ticket: PlaybackOperationTicket? = null
+        ticket: PlaybackOperationTicket? = null,
+        reusePreparedStandby: Boolean = false
     ) {
         ticket?.ensureActive()
         val previousIndex = currentIndex.takeIf { it in queue.indices }
@@ -1027,12 +1038,13 @@ internal class AndroidPlaybackOrchestrator private constructor(
         preloadJob?.cancelAndJoin()
         ticket?.ensureActive()
         preloadTargetIndex = null
-        // The standby engine may already hold this song, ready at its start: preloaded as the next
-        // song, or prepared for a crossfade. A tap on that song used to reset both engines and load
-        // it again from nothing (time to sound, 2026-12-07: about 100 ms on the emulator, plus the
-        // LOADING work around it). The ready engine becomes the active one, as at the end of a
-        // crossfade; anything else loads as before.
-        val reusesStandby = promotePreparedStandby(index, positionMs)
+        // On a skip (the fan's tap, or next/previous; not a natural advance, as on iOS) the standby
+        // engine may already hold this song, ready at its start: preloaded as the next song, or
+        // prepared for a crossfade. A tap on that song used to reset both engines and load it again
+        // from nothing (time to sound, 2026-12-07: about 100 ms on the emulator, plus the LOADING
+        // work around it). The ready engine becomes the active one, as at the end of a crossfade;
+        // anything else loads as before.
+        val reusesStandby = reusePreparedStandby && promotePreparedStandby(index, positionMs)
         if (!reusesStandby) {
             activeEngine.reset()
             standbyEngine.reset()
@@ -1064,10 +1076,11 @@ internal class AndroidPlaybackOrchestrator private constructor(
     /**
      * Makes the standby engine the active one when it already holds the song at [index], ready at
      * [positionMs] (a finished preload or crossfade preparation; callers have joined the preload
-     * first). The previous active engine is reset and becomes the standby. Answers whether that
-     * happened.
+     * first), not playing, and no fade has started on it. The previous active engine is reset and
+     * becomes the standby. Answers whether that happened.
      */
     private fun promotePreparedStandby(index: Int, positionMs: Long): Boolean {
+        if (activeCrossfadeFromIndex != null || incomingStart != null) return false
         val item = queue.getOrNull(index) ?: return false
         if (!standbyEngine.isPreparedFor(item) || !standbyEngine.isReady || standbyEngine.isPlaying) return false
         if (abs(standbyEngine.positionMs - positionMs) > PREPARED_POSITION_TOLERANCE_MS) return false
@@ -1319,7 +1332,8 @@ internal class AndroidPlaybackOrchestrator private constructor(
         return true
     }
 
-    private fun cancelCrossfade(errorCode: String, promoteIncoming: Boolean) {
+    /** [keepStandby]: a fade that was only armed leaves the standby player as it is. */
+    private fun cancelCrossfade(errorCode: String, promoteIncoming: Boolean, keepStandby: Boolean = false) {
         val fromIndex = activeCrossfadeFromIndex
         val toIndex = activeCrossfadeToIndex
         val wasCrossfading = fromIndex != null && toIndex != null
@@ -1334,7 +1348,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
             standbyEngine.reset()
             activeEngine.setVolume(if (playWhenReady) volume else 0f)
         } else if (wasCrossfading) {
-            standbyEngine.reset()
+            if (!keepStandby) standbyEngine.reset()
             activeEngine.setVolume(if (playWhenReady) volume else 0f)
         }
         activeCrossfadeFromIndex = null

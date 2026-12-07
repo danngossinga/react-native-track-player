@@ -1316,13 +1316,15 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         })
         orchestrator.setVolume(0)
         defer { orchestrator.stop() }
-        orchestrator.replaceQueue((0..<3).map { makeTrack(id: "skip-reuse-\($0)", url: url, duration: 28.2) }, currentIndex: 0)
+        // Two songs: after the skip there is no next song to preload, so the state settles.
+        orchestrator.replaceQueue((0..<2).map { makeTrack(id: "skip-reuse-\($0)", url: url, duration: 28.2) }, currentIndex: 0)
         let playing = expectation(description: "first song playing")
         orchestrator.play { result in
             if case .failure(let error) = result { XCTFail("Playback failed: \(error)") }
             playing.fulfill()
         }
         wait(for: [playing, preloaded], timeout: 10)
+        let loadsBefore = orchestrator.activeLoadCount
 
         let skipped = expectation(description: "skip to the preloaded song")
         orchestrator.skip(to: 1) { result in
@@ -1331,6 +1333,7 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         }
         wait(for: [skipped], timeout: 10)
         XCTAssertEqual(orchestrator.preparedStandbyPromotionCount, 1)
+        XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore, "The preloaded song must not load again")
         XCTAssertEqual(orchestrator.currentIndex, 1)
         XCTAssertTrue(orchestrator.playWhenReady)
         XCTAssertEqual(orchestrator.state, .playingSingle)
@@ -1342,6 +1345,7 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         }
         wait(for: [back], timeout: 10)
         XCTAssertEqual(orchestrator.preparedStandbyPromotionCount, 1, "A song the standby does not hold loads as before")
+        XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore + 1)
         XCTAssertEqual(orchestrator.currentIndex, 0)
     }
 
