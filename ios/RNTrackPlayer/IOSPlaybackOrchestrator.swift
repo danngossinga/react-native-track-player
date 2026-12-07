@@ -130,6 +130,14 @@ final class IOSPlaybackOrchestrator {
             engineB.playStartTimeoutMs = playStartTimeoutMs
         }
     }
+    /// How much audio (s) an engine waits for before it starts a track (`playBuffer`); both engines
+    /// read it at every load.
+    var playBufferSeconds: () -> Double = { playBufferDefaultSeconds } {
+        didSet {
+            engineA.playBufferSeconds = playBufferSeconds
+            engineB.playBufferSeconds = playBufferSeconds
+        }
+    }
     private var activeEngine: IOSCrossfadeEngine
     private var standbyEngine: IOSCrossfadeEngine
     private var queue: [Track] = []

@@ -34,6 +34,7 @@ import com.facebook.react.HeadlessJsTaskService
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.jstasks.HeadlessJsTaskConfig
 import com.google.android.exoplayer2.C
+import com.google.android.exoplayer2.DefaultLoadControl
 import com.google.android.exoplayer2.ui.R as ExoPlayerR
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.flow
@@ -67,6 +68,9 @@ class MusicService : HeadlessJsTaskService() {
     private var playbackOrchestratorIdentity: Any? = null
     private var orchestratorAudioContentType: Int = C.AUDIO_CONTENT_TYPE_MUSIC
     private var orchestratorHandlesAudioFocus: Boolean = false
+    // The crossfade engines' start buffer (playBuffer option, setup only, as on iOS); ExoPlayer's
+    // default 2.5 s until setupPlayer sets it.
+    private var orchestratorPlayBufferMs: Int = DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS
     private var playbackBackendFacade: PlaybackBackendFacade? = null
     private var orchestratedMediaSurface: AndroidOrchestratedMediaSurface? = null
     private val playbackControlOwnerRegistry = PlaybackControlOwnerRegistry()
@@ -297,6 +301,7 @@ class MusicService : HeadlessJsTaskService() {
             scope = scope,
             audioContentType = orchestratorAudioContentType,
             handleAudioFocus = orchestratorHandlesAudioFocus,
+            playBufferMs = orchestratorPlayBufferMs,
             delegate = object : AndroidPlaybackOrchestratorDelegate {
                 override fun onPlaybackStateChanged(state: AudioPlayerState) {
                     if (!isAuthoritative()) return
@@ -593,6 +598,9 @@ class MusicService : HeadlessJsTaskService() {
         }
         orchestratorAudioContentType = playerConfig.audioContentType.toExoAudioContentType()
         orchestratorHandlesAudioFocus = handleAudioFocus
+        playerOptions?.getDouble(PLAY_BUFFER_KEY)?.toMilliseconds()?.toInt()
+            ?.takeIf { playerOptions.containsKey(PLAY_BUFFER_KEY) && it >= 0 }
+            ?.let { orchestratorPlayBufferMs = it }
 
         val initialType = if (crossfadeEnabled) PlaybackBackendType.PING_PONG else PlaybackBackendType.STANDARD
         val backendFactory = PlaybackBackendFactory { type, identity ->

@@ -60,6 +60,8 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     private let playStartTimeout = TimeoutSetting(optionKey: "playStartTimeoutMs", defaultMs: playStartTimeoutDefaultMs)
     private let standardReadyTimeout = TimeoutSetting(optionKey: "standardReadyTimeoutMs", defaultMs: standardReadyTimeoutDefaultMs)
     private let standardSeekTimeout = TimeoutSetting(optionKey: "standardSeekTimeoutMs", defaultMs: standardSeekTimeoutDefaultMs)
+    /// How much audio the crossfade engines wait for before starting a track (`playBuffer`, setup only).
+    private let playBuffer = PlayBufferSetting()
     private let playbackBackendAuthority = PlaybackBackendAuthority()
     private let playerEventTokensLock = NSLock()
     private var playerEventTokens: [ObjectIdentifier: PlaybackBackendEventToken] = [:]
@@ -491,6 +493,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
             let orchestrator = IOSPlaybackOrchestrator()
             orchestrator.prepareTimeoutMs = { [weak self] in self?.prepareTimeout.milliseconds ?? prepareTimeoutDefaultMs }
             orchestrator.playStartTimeoutMs = { [weak self] in self?.playStartTimeout.milliseconds ?? playStartTimeoutDefaultMs }
+            orchestrator.playBufferSeconds = { [weak self] in self?.playBuffer.seconds ?? playBufferDefaultSeconds }
             return PingPongPlaybackBackend(
                 player: queuePlayer,
                 orchestrator: orchestrator,
@@ -793,8 +796,10 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
 
         crossfadeEnabled = config["crossfade"] as? Bool ?? false
         applyTimeouts(config)
+        playBuffer.apply(config)
         playbackOrchestrator.prepareTimeoutMs = { [weak self] in self?.prepareTimeout.milliseconds ?? prepareTimeoutDefaultMs }
         playbackOrchestrator.playStartTimeoutMs = { [weak self] in self?.playStartTimeout.milliseconds ?? playStartTimeoutDefaultMs }
+        playbackOrchestrator.playBufferSeconds = { [weak self] in self?.playBuffer.seconds ?? playBufferDefaultSeconds }
         let initialBackend: PlaybackBackendKind = crossfadeEnabled ? .pingPong : .standard
         installPlaybackBackendFacade(initialKind: initialBackend)
 

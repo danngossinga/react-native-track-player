@@ -10,6 +10,44 @@ let standardReadyTimeoutDefaultMs = 5000
 /// How long the standard backend waits for a seek to complete (`standardSeekTimeoutMs`).
 let standardSeekTimeoutDefaultMs = 25000
 
+/// How much audio, in seconds, a crossfade engine waits for before it starts a track, unless the
+/// app sets `playBuffer` at setupPlayer. 2.5 s is ExoPlayer's default `bufferForPlaybackMs`, the
+/// value the Android crossfade engine uses too: with 4 s segments both phones start as soon as the
+/// first segment has arrived, the start rule the app owner chose (shortest time to sound).
+let playBufferDefaultSeconds = 2.5
+
+/// The `playBuffer` option, in seconds: nil when it is not a finite number of at least 0 (booleans
+/// refused), so the default is kept. Android refuses a negative value the same way (MusicModule).
+func playBufferOption(_ value: Any?) -> Double? {
+    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+    let seconds = number.doubleValue
+    guard seconds.isFinite, seconds >= 0 else { return nil }
+    return seconds
+}
+
+/// The app's start buffer (`playBuffer`). Taken at setupPlayer only, as on Android where it is
+/// built into each player's load control: it is a setup constant on both phones, not a setting
+/// that changes while the app runs. Locked because the module's queue writes it and the engines
+/// (main) read it at every load.
+final class PlayBufferSetting {
+    private let lock = NSLock()
+    private var value = playBufferDefaultSeconds
+
+    var seconds: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    /// Takes a valid `playBuffer` from the setup options; any other value keeps the default.
+    func apply(_ options: [String: Any]) {
+        guard let seconds = playBufferOption(options["playBuffer"]) else { return }
+        lock.lock()
+        value = seconds
+        lock.unlock()
+    }
+}
+
 /// A timeout option (`prepareTimeoutMs`, `playStartTimeoutMs`...), in milliseconds: nil when it is
 /// not a number from 1 to 2147483646 (booleans refused), so the current value is kept. Same bounds
 /// as Android.
