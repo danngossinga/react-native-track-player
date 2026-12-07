@@ -1112,6 +1112,154 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         orchestrator.pause()
     }
 
+    /// Time to sound (2026-12-06): a track the queue prepared and left paused starts from that
+    /// item on play, as on Android, instead of being loaded a second time.
+    func test_realOrchestratorPlayStartsFreshlyPreparedItemWithoutReloading() throws {
+        let fixtureURL = try bundledAudioURL()
+        let track = makeTrack(id: "prepared-then-played", url: fixtureURL, duration: 28.2)
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.replaceQueue([track])
+
+        let loaded = expectation(description: "track prepared paused")
+        let loadResult = ObjectBox<Result<Void, Error>>()
+        orchestrator.skip(to: 0) {
+            loadResult.value = $0
+            loaded.fulfill()
+        }
+        wait(for: [loaded], timeout: 10)
+        if case .failure(let error) = try XCTUnwrap(loadResult.value) {
+            XCTFail("real orchestrator failed to prepare: \(error)")
+        }
+        XCTAssertEqual(orchestrator.state, .paused)
+        XCTAssertFalse(orchestrator.playWhenReady)
+        XCTAssertEqual(orchestrator.activeLoadCount, 1)
+
+        let played = expectation(description: "prepared item playing")
+        let playResult = ObjectBox<Result<Void, Error>>()
+        orchestrator.play {
+            playResult.value = $0
+            played.fulfill()
+        }
+        wait(for: [played], timeout: 10)
+        if case .failure(let error) = try XCTUnwrap(playResult.value) {
+            XCTFail("real orchestrator failed to play the prepared item: \(error)")
+        }
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+        XCTAssertTrue(orchestrator.playWhenReady)
+        XCTAssertEqual(orchestrator.activeLoadCount, 1, "play must not load the prepared track again")
+        orchestrator.pause()
+    }
+
+    /// The `playBuffer` option (seconds) is taken when it is a finite number of at least 0; any
+    /// other value keeps the default 2.5 s, which is ExoPlayer's start buffer on Android too.
+    func test_playBufferOptionKeepsTheDefaultUnlessValid() {
+        XCTAssertEqual(playBufferDefaultSeconds, 2.5)
+        XCTAssertEqual(playBufferOption(NSNumber(value: 1.5)), 1.5)
+        XCTAssertEqual(playBufferOption(NSNumber(value: 0)), 0)
+        XCTAssertNil(playBufferOption(NSNumber(value: -1)))
+        XCTAssertNil(playBufferOption(NSNumber(value: Double.nan)))
+        XCTAssertNil(playBufferOption(NSNumber(value: true)))
+        XCTAssertNil(playBufferOption("2"))
+        XCTAssertNil(playBufferOption(nil))
+
+        let setting = PlayBufferSetting()
+        XCTAssertEqual(setting.seconds, 2.5)
+        setting.apply(["playBuffer": "4"])
+        XCTAssertEqual(setting.seconds, 2.5)
+        setting.apply(["playBuffer": NSNumber(value: 1)])
+        XCTAssertEqual(setting.seconds, 1)
+    }
+
+    /// Start rule (same as Android): a track loads on the start buffer and does not wait to be
+    /// "likely to keep up"; once ready it fills its playing buffer (a standby track preloads as
+    /// before), and once it plays AVPlayer's stall protection is back.
+    func test_engineStartsOnTheStartBufferThenKeepsItsPlayingBuffer() throws {
+        let fixtureURL = try bundledAudioURL()
+        let track = makeTrack(id: "start-buffer", url: fixtureURL, duration: 28.2)
+        let engine = IOSCrossfadeEngine(name: "start-buffer")
+        engine.playBufferSeconds = { 1.5 }
+
+        let prepared = expectation(description: "engine prepared")
+        let prepareResult = ObjectBox<Result<Void, Error>>()
+        engine.prepare(track: track, position: 0) {
+            prepareResult.value = $0
+            prepared.fulfill()
+        }
+        wait(for: [prepared], timeout: 10)
+        if case .failure(let error) = try XCTUnwrap(prepareResult.value) {
+            XCTFail("engine failed to prepare: \(error)")
+        }
+        XCTAssertEqual(engine.loadForwardBufferSeconds, 1.5, "the item loads on the start buffer")
+        // Prepared but not played (a standby track): playing buffer, no stall wait yet.
+        XCTAssertEqual(engine.forwardBufferSeconds, IOSCrossfadeEngine.playingForwardBufferSeconds)
+        XCTAssertFalse(engine.waitsToMinimizeStalling)
+
+        let played = expectation(description: "engine playing")
+        let playResult = ObjectBox<Result<Void, Error>>()
+        engine.play(rate: 1) {
+            playResult.value = $0
+            played.fulfill()
+        }
+        wait(for: [played], timeout: 10)
+        if case .failure(let error) = try XCTUnwrap(playResult.value) {
+            XCTFail("engine failed to play: \(error)")
+        }
+        // The settle runs on the same `.playing` change; let the main queue deliver it.
+        let settled = expectation(description: "playing buffer restored")
+        DispatchQueue.main.async { settled.fulfill() }
+        wait(for: [settled], timeout: 2)
+        XCTAssertEqual(engine.forwardBufferSeconds, IOSCrossfadeEngine.playingForwardBufferSeconds)
+        XCTAssertTrue(engine.waitsToMinimizeStalling)
+
+        // A new load turns the stall wait off again until it plays.
+        let reloaded = expectation(description: "engine prepared again")
+        engine.prepare(track: track, position: 0) { _ in reloaded.fulfill() }
+        wait(for: [reloaded], timeout: 10)
+        XCTAssertFalse(engine.waitsToMinimizeStalling)
+        engine.reset()
+    }
+
+    /// An item loads with the app's playBuffer as forward buffer; 0 becomes the smallest positive
+    /// one, because AVPlayer reads 0 as "choose for me", which would buffer more.
+    func test_itemLoadsWithThePlayBufferAsForwardBuffer() {
+        XCTAssertEqual(IOSCrossfadeEngine.startForwardBufferSeconds(playBuffer: 2.5), 2.5)
+        XCTAssertEqual(IOSCrossfadeEngine.startForwardBufferSeconds(playBuffer: 1.5), 1.5)
+        XCTAssertEqual(
+            IOSCrossfadeEngine.startForwardBufferSeconds(playBuffer: 0),
+            IOSCrossfadeEngine.smallestStartBufferSeconds
+        )
+    }
+
+    /// A system event (interruption, route change, media reset) while the track waits paused
+    /// keeps the reload that recovers a stale item (lock-screen pause fix).
+    func test_realOrchestratorPlayAfterSystemEventReloadsPreparedItem() throws {
+        let fixtureURL = try bundledAudioURL()
+        let track = makeTrack(id: "prepared-then-interrupted", url: fixtureURL, duration: 28.2)
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.replaceQueue([track])
+
+        let loaded = expectation(description: "track prepared paused")
+        orchestrator.skip(to: 0) { _ in loaded.fulfill() }
+        wait(for: [loaded], timeout: 10)
+        XCTAssertEqual(orchestrator.activeLoadCount, 1)
+
+        orchestrator.checkpointForSystemEvent("audioRouteChange")
+
+        let played = expectation(description: "reloaded item playing")
+        let playResult = ObjectBox<Result<Void, Error>>()
+        orchestrator.play {
+            playResult.value = $0
+            played.fulfill()
+        }
+        wait(for: [played], timeout: 10)
+        if case .failure(let error) = try XCTUnwrap(playResult.value) {
+            XCTFail("real orchestrator failed to play after the system event: \(error)")
+        }
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+        XCTAssertEqual(orchestrator.activeLoadCount, 2, "a system event keeps the recovery reload")
+        orchestrator.pause()
+    }
+
     func test_explicitPrepareReusesReadyStandbyButHonorsDifferentPositionAndTarget() throws {
         let url = try bundledAudioURL()
         let preloaded = expectation(description: "automatic standby preload finished")

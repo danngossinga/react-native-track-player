@@ -130,6 +130,14 @@ final class IOSPlaybackOrchestrator {
             engineB.playStartTimeoutMs = playStartTimeoutMs
         }
     }
+    /// How much audio (s) an engine waits for before it starts a track (`playBuffer`); both engines
+    /// read it at every load.
+    var playBufferSeconds: () -> Double = { playBufferDefaultSeconds } {
+        didSet {
+            engineA.playBufferSeconds = playBufferSeconds
+            engineB.playBufferSeconds = playBufferSeconds
+        }
+    }
     private var activeEngine: IOSCrossfadeEngine
     private var standbyEngine: IOSCrossfadeEngine
     private var queue: [Track] = []
@@ -152,6 +160,16 @@ final class IOSPlaybackOrchestrator {
     private let checkpointStore = PlaybackCheckpointStore()
     private var lastKnownState: State = .none
     private var pendingRecoveryPosition: Double?
+    /// The run whose load left the active engine prepared and paused, never played since and
+    /// with no system event (interruption, route change, media reset) since. A play from that
+    /// state starts the prepared item instead of loading it again, as Android does
+    /// (`ensureActivePrepared`): the second load cost a full playlist and segment round trip
+    /// before the first sound (time to sound, 2026-12-06). Any other paused state keeps the
+    /// reload that recovers an item left stale by a lock-screen pause (ce5fbe7).
+    private var freshlyPreparedRunId: Int?
+    /// How far the prepared item may sit from the resume position and still be started as it
+    /// is; Android's `PREPARED_POSITION_TOLERANCE_MS` (same value).
+    private static let preparedPositionToleranceSeconds: Double = 0.25
     private let operationRegistry = PlaybackBackendOperationRegistry()
     private let seekOperation: SeekOperation
     private let standbyPrepareOperation: StandbyPrepareOperation
@@ -185,6 +203,10 @@ final class IOSPlaybackOrchestrator {
     var transitionGeneration: Int {
         return runId
     }
+
+    /// How many times a track was loaded into the active engine (`loadIndex`). Read by tests
+    /// to prove a play reuses an item already prepared instead of loading it again.
+    private(set) var activeLoadCount = 0
 
     var isEndObservationScheduled: Bool {
         return endObserverWorkItem != nil
@@ -518,7 +540,11 @@ final class IOSPlaybackOrchestrator {
             completion?(.success(()))
         case .paused:
             let resumePosition = resumePositionForCurrentIndex()
-            recoverCurrentItem(position: resumePosition, reason: "play_from_paused", completion: completion)
+            if canStartFreshlyPreparedItem(at: resumePosition) {
+                startFreshlyPreparedItem(position: resumePosition, completion: completion)
+            } else {
+                recoverCurrentItem(position: resumePosition, reason: "play_from_paused", completion: completion)
+            }
         case .idle, .ended:
             let indexToPlay = queue.indices.contains(currentIndex) ? currentIndex : 0
             guard queue.indices.contains(indexToPlay) else {
@@ -568,6 +594,8 @@ final class IOSPlaybackOrchestrator {
     }
 
     func checkpointForSystemEvent(_ reason: String) {
+        // After a system event the prepared item is no longer trusted: the next play reloads it.
+        freshlyPreparedRunId = nil
         checkpoint(reason: reason)
         if !playWhenReady {
             scheduledStartWorkItem?.cancel()
@@ -1087,6 +1115,7 @@ final class IOSPlaybackOrchestrator {
             )))
         }
         runId += 1
+        activeLoadCount += 1
         let currentRunId = runId
         let lastIndex = currentIndex >= 0 ? currentIndex : nil
         let lastPosition = currentTime
@@ -1154,6 +1183,7 @@ final class IOSPlaybackOrchestrator {
                         self.checkpoint(position: position, reason: "load")
                         self.playWhenReady = false
                         self.state = .paused
+                        self.freshlyPreparedRunId = currentRunId
                         self.activeEngine.setVolume(self.volume)
                         self.operationRegistry.performAfterCurrentMutation {
                             self.delegate?.playbackOrchestrator(
@@ -1865,6 +1895,77 @@ final class IOSPlaybackOrchestrator {
     private func checkpointForCurrentIndex() -> PlaybackCheckpoint? {
         guard hasCurrentItem else { return nil }
         return checkpointStore.load(queueHash: queueHash(), currentIndex: currentIndex)
+    }
+
+    /// Whether a play from paused may start the active engine's item as it is: the item was
+    /// prepared by the latest load (no other work since: `runId` moves with any), never
+    /// played, is ready with no error, belongs to the current track, and sits where playback
+    /// should resume.
+    private func canStartFreshlyPreparedItem(at position: Double) -> Bool {
+        guard let freshRun = freshlyPreparedRunId, freshRun == runId,
+              activeEngineIndex == currentIndex,
+              activeEngine.state == .ready,
+              activeEngine.isReady,
+              abs(activeEngine.currentTime - position) <= Self.preparedPositionToleranceSeconds else {
+            return false
+        }
+        return true
+    }
+
+    /// Plays the item the last load prepared, as the playing branch of `loadIndex` does once its
+    /// item is ready. A start that fails falls back to the reload a paused item gets otherwise.
+    private func startFreshlyPreparedItem(
+        position: Double,
+        completion: ((Result<Void, Error>) -> Void)?
+    ) {
+        let index = currentIndex
+        IOSPlaybackLog.log("play prepared item index=\(index) position=\(position)")
+        freshlyPreparedRunId = nil
+        let completionGate = PlaybackBackendCommandCompletion<Void> { result in
+            completion?(result)
+        }
+        let ticket = operationRegistry.begin { [weak self, completionGate] reason in
+            guard let self = self else { return }
+            self.stabilizeCancelledOperation()
+            completionGate.resolve(.failure(self.makeError(
+                "cancelled",
+                "Playback start was cancelled by \(reason)."
+            )))
+        }
+        runId += 1
+        let currentRunId = runId
+        state = .loading
+        emitStateIfNeeded()
+        activeEngine.setVolume(volume)
+        activeEngine.play(rate: rate) { [weak self, completionGate] playResult in
+            guard let self = self else { return }
+            self.operationRegistry.performAfterCurrentMutation {
+                DispatchQueue.main.async {
+                    guard self.runId == currentRunId, self.operationRegistry.isCurrent(ticket) else { return }
+                    switch playResult {
+                    case .success:
+                        guard self.operationRegistry.complete(ticket, perform: {
+                            self.state = .playingSingle
+                            self.scheduleEndObserver()
+                            self.operationRegistry.performAfterCurrentMutation {
+                                self.preloadNextIfPossible()
+                                self.emitStateIfNeeded()
+                                self.refreshNowPlaying()
+                            }
+                        }) else { return }
+                        completionGate.resolve(.success(()))
+                    case .failure(let error):
+                        IOSPlaybackLog.log("play prepared item failed index=\(index) error=\(error.localizedDescription)")
+                        // Ends this operation first, so the reload's own operation does not
+                        // cancel it (which would answer the command as cancelled).
+                        guard self.operationRegistry.complete(ticket) else { return }
+                        self.recoverCurrentItem(position: position, reason: "play_prepared_failed") { result in
+                            completionGate.resolve(result)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private func recoverCurrentItem(

@@ -7,6 +7,7 @@ import android.os.SystemClock
 import com.doublesymmetry.trackplayer.model.TrackAudioItem
 import com.doublesymmetry.trackplayer.utils.RejectionException
 import com.google.android.exoplayer2.C
+import com.google.android.exoplayer2.DefaultLoadControl
 import com.google.android.exoplayer2.ExoPlayer
 import com.google.android.exoplayer2.MediaItem
 import com.google.android.exoplayer2.MediaMetadata
@@ -78,11 +79,50 @@ internal interface AndroidCrossfadeEnginePort {
     fun setRate(value: Float)
 }
 
+/** The four buffer durations (ms) a crossfade engine's ExoPlayer is built with. */
+internal data class CrossfadeBufferDurations(
+    val minBufferMs: Int,
+    val maxBufferMs: Int,
+    val bufferForPlaybackMs: Int,
+    val bufferForPlaybackAfterRebufferMs: Int
+)
+
+/**
+ * The start rule, same as the iOS engine: a track starts once [playBufferMs] of audio has arrived
+ * (the `playBuffer` option, ExoPlayer's 2.5 s by default; with 4 s segments, the first segment).
+ * Only that start threshold is the app's: the other buffers keep ExoPlayer's defaults, raised to
+ * the start buffer when it is larger, since ExoPlayer requires min >= start and max >= min.
+ */
+internal fun crossfadeBufferDurations(playBufferMs: Int): CrossfadeBufferDurations {
+    val startMs = max(0, playBufferMs)
+    val rebufferMs = DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
+    val minMs = max(DefaultLoadControl.DEFAULT_MIN_BUFFER_MS, max(startMs, rebufferMs))
+    return CrossfadeBufferDurations(
+        minBufferMs = minMs,
+        maxBufferMs = max(DefaultLoadControl.DEFAULT_MAX_BUFFER_MS, minMs),
+        bufferForPlaybackMs = startMs,
+        bufferForPlaybackAfterRebufferMs = rebufferMs
+    )
+}
+
+internal fun crossfadeLoadControl(playBufferMs: Int): DefaultLoadControl {
+    val durations = crossfadeBufferDurations(playBufferMs)
+    return DefaultLoadControl.Builder()
+        .setBufferDurationsMs(
+            durations.minBufferMs,
+            durations.maxBufferMs,
+            durations.bufferForPlaybackMs,
+            durations.bufferForPlaybackAfterRebufferMs
+        )
+        .build()
+}
+
 internal class AndroidCrossfadeEngine(
     context: Context,
     override val name: String,
     audioContentType: Int,
-    handleAudioFocus: Boolean
+    handleAudioFocus: Boolean,
+    playBufferMs: Int = DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS
 ) : AndroidCrossfadeEnginePort {
     private val httpDataSourceFactory = DefaultHttpDataSource.Factory()
     private val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
@@ -94,6 +134,7 @@ internal class AndroidCrossfadeEngine(
 
     val player: ExoPlayer = ExoPlayer.Builder(context)
         .setMediaSourceFactory(mediaSourceFactory)
+        .setLoadControl(crossfadeLoadControl(playBufferMs))
         .build()
         .apply {
             volume = 0f
