@@ -1097,11 +1097,11 @@ internal class AndroidPlaybackOrchestrator private constructor(
     }
 
     private fun preloadNextIfPossible() {
-        if (state == AndroidPlaybackOrchestratorState.CROSSFADING ||
-            state == AndroidPlaybackOrchestratorState.PAUSED_DURING_CROSSFADE
-        ) {
-            return
-        }
+        // As on iOS (preloadNextIfPossibleLocked only from playingSingle), the next song is loaded
+        // once this one plays: preloaded while a loaded song still waited paused, it competed with
+        // that song's start for the network, the proxy and the main thread (+130-170 ms before
+        // the first sound on the emulator, 2026-12-07). Play, and every start, call this again.
+        if (!playWhenReady || state !in PRELOAD_STATES) return
         val nextIndex = nextIndexFor(currentIndex) ?: return
         if (!canPreload(nextIndex)) return
         val nextItem = queue.getOrNull(nextIndex) ?: return
@@ -1402,6 +1402,11 @@ internal class AndroidPlaybackOrchestrator private constructor(
     }
 
     internal companion object {
+        /** The states from which the next song may be preloaded (crossfades excluded). */
+        private val PRELOAD_STATES = setOf(
+            AndroidPlaybackOrchestratorState.PLAYING_SINGLE,
+            AndroidPlaybackOrchestratorState.PRELOADING_NEXT
+        )
         fun forTesting(
             scope: CoroutineScope,
             delegate: AndroidPlaybackOrchestratorDelegate,
