@@ -2101,13 +2101,19 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         // Metadata's cache instead of a new download.
         Metadata.update(for: sourcePlayer, with: metadata)
 
-        var nowPlayingInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-        nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = source.currentTime
+        // Through the same controller as the metadata above: its writes are applied in order on
+        // its own queue, and its dictionary is what it writes to the centre. A direct write to
+        // the centre could be overwritten by a later controller write without the rate (the
+        // artwork now comes from a cache, right after the metadata), leaving the lock screen
+        // with no playback rate after a resume.
+        var timing: [NowPlayingInfoKeyValue] = [
+            NowPlayingInfoProperty.elapsedPlaybackTime(source.currentTime),
+            NowPlayingInfoProperty.playbackRate(Double(source.nowPlayingPlaybackRate))
+        ]
         if source.duration > 0 {
-            nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = source.duration
+            timing.append(MediaItemProperty.duration(source.duration))
         }
-        nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = Double(source.nowPlayingPlaybackRate)
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
+        sourcePlayer.nowPlayingInfoController.set(keyValues: timing)
         IOSPlaybackLog.log("nowPlaying center index=\(index) elapsed=\(source.currentTime)")
     }
 }
