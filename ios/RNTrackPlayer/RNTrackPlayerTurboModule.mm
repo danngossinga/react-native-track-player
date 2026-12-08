@@ -21,7 +21,7 @@
 - (void)load:(NSDictionary *)trackDict resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)remove:(NSArray *)objects resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)removeUpcomingTracks:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
-- (void)skip:(NSNumber *)trackIndex initialTime:(double)initialTime resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
+- (void)skip:(NSNumber *)trackIndex initialTime:(double)initialTime playWhenReady:(double)playWhenReady resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)skipToNext:(double)initialTime resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)skipToPrevious:(double)initialTime resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)reset:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
@@ -124,9 +124,10 @@
   [self removeUpcomingTracks:resolve rejecter:reject];
 }
 
-- (void)skip:(double)trackIndex initialTime:(double)initialTime resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+// playWhenReady: -1 keeps the play intent, 0 loads paused, 1 plays as soon as ready (see the spec).
+- (void)skip:(double)trackIndex initialTime:(double)initialTime playWhenReady:(double)playWhenReady resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
-  [self skip:@(trackIndex) initialTime:initialTime resolver:resolve rejecter:reject];
+  [self skip:@(trackIndex) initialTime:initialTime playWhenReady:playWhenReady resolver:resolve rejecter:reject];
 }
 
 - (void)skipToNext:(double)initialTime resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject

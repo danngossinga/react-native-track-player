@@ -32,6 +32,9 @@ jobs:
               - 'tsconfig.json'
               - 'yarn.lock'
               - 'src/**'
+              - 'scripts/verify-native-spec-arity.js'
+              - 'android/src/main/jni/**'
+              - 'ios/RNTrackPlayer/RNTrackPlayerTurboModule.mm'
               - 'example/src/**'
               - 'example/**.json'
               - 'example/**.js'
@@ -74,6 +77,11 @@ jobs:
           yarn run ci:lint
           yarn run ci:format
           yarn run types
+      # The Android JNI fallback and the iOS TurboModule selectors are kept by hand: a spec method
+      # that gains an argument without them is refused at run time on the phone.
+      - name: Check Native Spec Bindings
+        if: ${{ needs.check-changes.outputs.should-check-types }}
+        run: yarn run test:native-spec-arity
       - name: Example - Check Lint, Format & Types
         if: ${{ needs.check-changes.outputs.should-check-types }}
         run: |

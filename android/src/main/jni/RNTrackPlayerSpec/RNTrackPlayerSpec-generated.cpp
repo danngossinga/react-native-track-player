@@ -39,7 +39,7 @@ TRACK_PLAYER_PROMISE_METHOD(load, "(Lcom/facebook/react/bridge/ReadableMap;Lcom/
 TRACK_PLAYER_PROMISE_METHOD(move, "(DDLcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(remove, "(Lcom/facebook/react/bridge/ReadableArray;Lcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(removeUpcomingTracks, "(Lcom/facebook/react/bridge/Promise;)V")
-TRACK_PLAYER_PROMISE_METHOD(skip, "(DDLcom/facebook/react/bridge/Promise;)V")
+TRACK_PLAYER_PROMISE_METHOD(skip, "(DDDLcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(skipToNext, "(DLcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(skipToPrevious, "(DLcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(reset, "(Lcom/facebook/react/bridge/Promise;)V")
@@ -90,7 +90,7 @@ NativeTrackPlayerModuleSpecJSI::NativeTrackPlayerModuleSpecJSI(
   methodMap_["move"] = MethodMetadata {2, __hostFunction_NativeTrackPlayerModuleSpecJSI_move};
   methodMap_["remove"] = MethodMetadata {1, __hostFunction_NativeTrackPlayerModuleSpecJSI_remove};
   methodMap_["removeUpcomingTracks"] = MethodMetadata {0, __hostFunction_NativeTrackPlayerModuleSpecJSI_removeUpcomingTracks};
-  methodMap_["skip"] = MethodMetadata {2, __hostFunction_NativeTrackPlayerModuleSpecJSI_skip};
+  methodMap_["skip"] = MethodMetadata {3, __hostFunction_NativeTrackPlayerModuleSpecJSI_skip};
   methodMap_["skipToNext"] = MethodMetadata {1, __hostFunction_NativeTrackPlayerModuleSpecJSI_skipToNext};
   methodMap_["skipToPrevious"] = MethodMetadata {1, __hostFunction_NativeTrackPlayerModuleSpecJSI_skipToPrevious};
   methodMap_["reset"] = MethodMetadata {0, __hostFunction_NativeTrackPlayerModuleSpecJSI_reset};
