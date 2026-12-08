@@ -1349,6 +1349,40 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertEqual(orchestrator.currentIndex, 0)
     }
 
+    func test_skipToTheSongAlreadyPlayingGoesBackToItsStartWithoutLoadingAgain() throws {
+        // Time to sound (2026-12-07): replaying the same song used to reset both engines and load
+        // it again; the active engine already holds it, so going back to the start is enough.
+        let url = try bundledAudioURL()
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        // One song: no next song to preload, so the state settles.
+        orchestrator.replaceQueue([makeTrack(id: "restart-0", url: url, duration: 28.2)], currentIndex: 0)
+        let playing = expectation(description: "song playing")
+        orchestrator.play { result in
+            if case .failure(let error) = result { XCTFail("Playback failed: \(error)") }
+            playing.fulfill()
+        }
+        wait(for: [playing], timeout: 10)
+        let sought = expectation(description: "seek into the song")
+        orchestrator.seek(to: 5) { _ in sought.fulfill() }
+        wait(for: [sought], timeout: 10)
+        let loadsBefore = orchestrator.activeLoadCount
+
+        let restarted = expectation(description: "skip to the same song")
+        orchestrator.skip(to: 0) { result in
+            if case .failure(let error) = result { XCTFail("Skip failed: \(error)") }
+            restarted.fulfill()
+        }
+        wait(for: [restarted], timeout: 10)
+        XCTAssertEqual(orchestrator.activeRestartCount, 1)
+        XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore, "The song already held must not load again")
+        XCTAssertLessThan(orchestrator.currentTime, 1)
+        XCTAssertEqual(orchestrator.currentIndex, 0)
+        XCTAssertTrue(orchestrator.playWhenReady)
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+    }
+
     func test_realOrchestratorQueueSyncPromotesRetainedIncomingCrossfadeTrack() throws {
         let fixtureURL = try bundledAudioURL()
         let outgoing = makeTrack(id: "crossfade-outgoing", url: fixtureURL, duration: 28.2)
