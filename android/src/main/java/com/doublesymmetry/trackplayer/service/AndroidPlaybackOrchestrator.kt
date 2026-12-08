@@ -1044,8 +1044,12 @@ internal class AndroidPlaybackOrchestrator private constructor(
         // from nothing (time to sound, 2026-12-07: about 100 ms on the emulator, plus the LOADING
         // work around it). The ready engine becomes the active one, as at the end of a crossfade;
         // anything else loads as before.
-        val reusesStandby = reusePreparedStandby && promotePreparedStandby(index, positionMs)
-        if (!reusesStandby) {
+        // A skip to the song the active engine already holds (the fan taps the song that is playing
+        // or paused) goes back to the asked position on that engine instead of loading it again
+        // (time to sound, 2026-12-07: about 180 ms on the emulator). The standby keeps the next song.
+        val restartsActive = reusePreparedStandby && index == currentIndex && canRestartActive(index)
+        val reusesStandby = !restartsActive && reusePreparedStandby && promotePreparedStandby(index, positionMs)
+        if (!restartsActive && !reusesStandby) {
             activeEngine.reset()
             standbyEngine.reset()
         }
@@ -1057,7 +1061,11 @@ internal class AndroidPlaybackOrchestrator private constructor(
         }
         delegate.onNowPlayingChanged(index)
         notifySnapshotChanged()
-        if (!reusesStandby) {
+        if (restartsActive) {
+            androidXfadeLog("skip restarts active engine index=$index engine=${activeEngine.name}")
+            activeEngine.seekTo(positionMs, timeoutMs = prepareTimeoutMs(), ticket = ticket)
+            ticket?.ensureActive()
+        } else if (!reusesStandby) {
             activeEngine.prepare(queue[index], positionMs, timeoutMs = prepareTimeoutMs(), ticket = ticket)
             ticket?.ensureActive()
         }
@@ -1071,6 +1079,16 @@ internal class AndroidPlaybackOrchestrator private constructor(
         }
         notifySnapshotChanged()
         preloadNextIfPossible()
+    }
+
+    /**
+     * Whether a skip to [index] may reuse the active engine as it is: it holds that song, ready
+     * with no error, and no fade has started (a fade moves the song between engines).
+     */
+    private fun canRestartActive(index: Int): Boolean {
+        if (activeCrossfadeFromIndex != null || incomingStart != null) return false
+        val item = queue.getOrNull(index) ?: return false
+        return activeEngine.isPreparedFor(item) && activeEngine.isReady
     }
 
     /**

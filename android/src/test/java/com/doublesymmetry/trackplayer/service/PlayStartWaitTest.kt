@@ -735,6 +735,36 @@ class PlayStartWaitTest {
         rig.orchestrator.release()
     }
 
+    @Test
+    fun aSkipToTheSongAlreadyPlayingGoesBackToItsStartWithoutLoadingItAgain() = runTest {
+        // Time to sound (2026-12-07): replaying the same song used to reset both players and load
+        // it again; the active player already holds it, so going back to the start is enough.
+        for (paused in listOf(false, true)) {
+            val rig = Rig(this)
+            rig.orchestrator.setQueue(rig.items(3))
+            rig.orchestrator.play()
+            runCurrent()
+            if (paused) rig.orchestrator.pause()
+            rig.a.seekTo(4_000L, 0L, null)
+            val loadsBefore = rig.a.prepares + rig.b.prepares
+            rig.orchestrator.skip(0)
+            runCurrent()
+            assertEquals("No load for the song already held, nor for the next one", loadsBefore, rig.a.prepares + rig.b.prepares)
+            assertEquals(0L, rig.a.positionMs)
+            assertTrue(rig.a.isPreparedFor(rig.lastItems[0]))
+            assertTrue("The next song stays preloaded.", rig.b.isPreparedFor(rig.lastItems[1]))
+            assertEquals(0, rig.orchestrator.currentIndex)
+            if (paused) {
+                assertFalse(rig.a.playWhenReady)
+                assertEquals(AndroidPlaybackOrchestratorState.PAUSED, rig.orchestrator.state)
+            } else {
+                assertTrue(rig.a.isPlaying)
+                assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+            }
+            rig.orchestrator.release()
+        }
+    }
+
     private class Rig(private val scope: TestScope) {
         val delegate = Recorder()
         val a = Engine("engineA") { scope.currentTime }
