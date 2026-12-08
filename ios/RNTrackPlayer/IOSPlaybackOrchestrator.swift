@@ -1294,9 +1294,7 @@ final class IOSPlaybackOrchestrator {
             // like the engines' own completions, so the caller's ticket is fully set up first.
             DispatchQueue.main.async { onPrepared(.success(())) }
         } else {
-            // Asked to play: the engine starts the song as soon as AVPlayer can (see `EarlyStart`).
-            let earlyStart = autoPlay ? IOSCrossfadeEngine.EarlyStart(rate: rate, volume: volume) : nil
-            activeEngine.prepare(track: track, position: position, startAt: earlyStart, completion: onPrepared)
+            activeEngine.prepare(track: track, position: position, completion: onPrepared)
         }
     }
 

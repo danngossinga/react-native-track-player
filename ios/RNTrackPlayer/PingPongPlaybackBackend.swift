@@ -97,7 +97,6 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
             player.stop()
             player.clear()
             try player.add(items: queue)
-            keepQueueStoreSilent()
         }
         orchestrator.setRate(snapshot.rate)
         if isAuthoritative {
@@ -214,8 +213,6 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
         player.playWhenReady = false
         player.automaticallyUpdateNowPlayingInfo = false
         player.repeatMode = SwiftAudioEx.RepeatMode(rawValue: snapshot.repeatMode) ?? .off
-        // The shared player may still hold the standard backend's item: it stops loading it.
-        keepQueueStoreSilent()
         orchestrator.activatePreparedPlayback(
             playWhenReady: snapshot.playWhenReady,
             restoredVolume: 0
@@ -267,27 +264,12 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
         orchestrator.stop()
     }
 
-    /// The queue lives in the shared `QueuedAudioPlayer` (it is the queue every backend reads),
-    /// but in this mode its own AVPlayer never plays: the two engines do. SwiftAudioEx loads the
-    /// queue's current item into that AVPlayer whenever the current item changes (a new queue,
-    /// a load, removing the current song), so every new queue fetched the first song twice
-    /// (time to first sound, 2026-12-08: a second playlist, key, first and second segment in
-    /// the proxy next to the active engine's, and the second segment reached the engine ~40 ms
-    /// later). `stop()` cancels that load before it asks for anything past the playlist; the queue
-    /// stays. Only while this backend is the authority: before that, the shared player is the
-    /// standard backend's, playing for real.
-    private func keepQueueStoreSilent() {
-        guard isAuthoritative, !disposed else { return }
-        player.stop()
-    }
-
     func syncQueue(_ tracks: [Track]) {
         orchestrator.setQueue(tracks)
     }
 
     func add(_ tracks: [Track], at index: Int) throws {
         try player.add(items: tracks, at: index)
-        keepQueueStoreSilent()
         orchestrator.setQueue(queueProvider())
     }
 
@@ -301,7 +283,6 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
         for index in indexes {
             try player.removeItem(at: index)
         }
-        keepQueueStoreSilent()
         orchestrator.setQueue(queueProvider())
     }
 
@@ -312,7 +293,6 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
 
     func removeUpcomingTracks() {
         player.removeUpcomingItems()
-        keepQueueStoreSilent()
         orchestrator.setQueue(queueProvider())
     }
 
@@ -320,7 +300,6 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
         player.clear()
         try player.add(items: tracks)
         player.volume = 0
-        keepQueueStoreSilent()
         orchestrator.replaceQueue(tracks, currentIndex: -1)
     }
 
@@ -332,7 +311,6 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
     func load(_ track: Track, completion: @escaping (Result<Int, Error>) -> Void) {
         player.load(item: track)
         player.volume = 0
-        keepQueueStoreSilent()
         orchestrator.load(track: track, completion: completion)
     }
 
