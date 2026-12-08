@@ -747,7 +747,13 @@ final class IOSPlaybackOrchestrator {
         let wasPlaying = playWhenReady
         // Read before the fade is cancelled: during a fade the song moves between engines, so the
         // active engine is not reused as it is.
-        let mayRestartActive = reusePreparedStandby && state != .crossfading && state != .pausedDuringCrossfade
+        // A scheduled fade whose start has begun (`startingCrossfadeRunId` marks it) has told the
+        // standby to play: that case loads too (both engines reset), as on Android.
+        crossfadeMutationLock.lock()
+        let fadeStarting = scheduledCrossfade.map { $0.runId == startingCrossfadeRunId } ?? false
+        crossfadeMutationLock.unlock()
+        let mayRestartActive = reusePreparedStandby && !fadeStarting
+            && state != .crossfading && state != .pausedDuringCrossfade
         operationRegistry.invalidateAll(reason: "skip")
         emitCrossfadeCancellationIfNeeded(errorCode: "skip")
         cancelActiveCrossfade(errorCode: "skip")
@@ -1160,11 +1166,11 @@ final class IOSPlaybackOrchestrator {
         // (time to sound, 2026-12-07: about 180 ms on Android, same path here). The standby keeps
         // the next song.
         // The engine leaves `.ready` at its first play, so a song that has played is `.playing` or
-        // `.paused`; a failed, loading or idle engine loads as before. A fade that is starting has
-        // told the standby to play: that case loads too (both engines reset), as on Android.
+        // `.paused`; a failed, loading or idle engine loads as before. A standby told to play (a fade
+        // starting, see `skip`) is a second guard.
         let restartsActive = restartActive && activeEngineIndex == index
             && [IOSCrossfadeEngineState.ready, .playing, .paused].contains(activeEngine.state) && activeEngine.isReady
-            && startingCrossfadeRunId == nil && standbyEngine.timeControlStatus == .paused
+            && standbyEngine.timeControlStatus == .paused
         let reusesStandby = !restartsActive && reusePreparedStandby
             && promotePreparedStandby(for: index, position: position)
         if restartsActive {

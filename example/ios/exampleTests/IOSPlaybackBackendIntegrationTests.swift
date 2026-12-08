@@ -1425,6 +1425,45 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertEqual(orchestrator.state, .playingSingle)
     }
 
+    func test_skipToTheSongAlreadyPlayingStillRestartsAfterACompletedCrossfade() throws {
+        // A finished fade must not leave a mark that stops later restarts (review, 2026-12-08).
+        let url = try bundledAudioURL()
+        let outgoing = makeTrack(id: "restart-after-fade-0", url: url, duration: 28.2)
+        let incoming = makeTrack(id: "restart-after-fade-1", url: url, duration: 28.2)
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        orchestrator.replaceQueue([outgoing, incoming], currentIndex: 0)
+        let played = expectation(description: "first song playing")
+        orchestrator.play { _ in played.fulfill() }
+        wait(for: [played], timeout: 10)
+        let prepared = expectation(description: "fade target prepared")
+        orchestrator.prepareCrossfade(previous: false, seekTo: 0) { result in
+            if case .failure(let error) = result { XCTFail("Prepare failed: \(error)") }
+            prepared.fulfill()
+        }
+        wait(for: [prepared], timeout: 10)
+        let faded = expectation(description: "fade completed")
+        orchestrator.crossFade(fadeDuration: 500, fadeInterval: 50, fadeToVolume: 1, waitUntil: 0) { result in
+            if case .failure(let error) = result { XCTFail("Fade failed: \(error)") }
+            faded.fulfill()
+        }
+        wait(for: [faded], timeout: 10)
+        XCTAssertEqual(orchestrator.currentIndex, 1)
+        let loadsBefore = orchestrator.activeLoadCount
+
+        let restarted = expectation(description: "skip to the song the fade brought in")
+        orchestrator.skip(to: 1) { result in
+            if case .failure(let error) = result { XCTFail("Skip failed: \(error)") }
+            restarted.fulfill()
+        }
+        wait(for: [restarted], timeout: 10)
+        XCTAssertEqual(orchestrator.activeRestartCount, 1)
+        XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore)
+        XCTAssertEqual(orchestrator.currentIndex, 1)
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+    }
+
     func test_realOrchestratorQueueSyncPromotesRetainedIncomingCrossfadeTrack() throws {
         let fixtureURL = try bundledAudioURL()
         let outgoing = makeTrack(id: "crossfade-outgoing", url: fixtureURL, duration: 28.2)
