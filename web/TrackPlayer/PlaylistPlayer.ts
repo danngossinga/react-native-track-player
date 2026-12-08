@@ -91,7 +91,8 @@ export class PlaylistPlayer extends Player {
     }
   }
 
-  public async skip(index: number, initialPosition?: number) {
+  /** playWhenReady: -1 (or left out) keeps the play intent, 0 loads paused, 1 plays (as native). */
+  public async skip(index: number, initialPosition?: number, playWhenReady = -1) {
     const track = this.playlist[index];
 
     if (track === undefined) {
@@ -99,6 +100,8 @@ export class PlaylistPlayer extends Player {
     }
 
     await this.goToIndex(index, initialPosition);
+    if (playWhenReady === 1) await this.play();
+    else if (playWhenReady === 0) await this.pause();
   }
 
   public async skipToNext(initialPosition?: number) {

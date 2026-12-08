@@ -1464,6 +1464,37 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertEqual(orchestrator.state, .playingSingle)
     }
 
+    func test_skipAskedToPlayStartsTheSongWithoutASeparatePlay() throws {
+        // Time to sound (2026-12-07): the app skipped, waited, then called play(); the skip now
+        // carries the play intent, so the song starts as soon as it is ready.
+        let url = try bundledAudioURL()
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        orchestrator.replaceQueue([makeTrack(id: "play-intent-0", url: url, duration: 28.2)], currentIndex: 0)
+        XCTAssertFalse(orchestrator.playWhenReady)
+        let started = expectation(description: "skip asked to play")
+        orchestrator.skip(to: 0, playWhenReady: true) { result in
+            if case .failure(let error) = result { XCTFail("Skip failed: \(error)") }
+            started.fulfill()
+        }
+        wait(for: [started], timeout: 10)
+        XCTAssertTrue(orchestrator.playWhenReady)
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+
+        // Asked to load paused: the song already playing stops.
+        let paused = expectation(description: "skip asked to load paused")
+        orchestrator.skip(to: 0, playWhenReady: false) { result in
+            if case .failure(let error) = result { XCTFail("Skip failed: \(error)") }
+            paused.fulfill()
+        }
+        wait(for: [paused], timeout: 10)
+        XCTAssertFalse(orchestrator.playWhenReady)
+        XCTAssertEqual(orchestrator.state, .paused)
+        XCTAssertEqual(orchestrator.activeRestartCount, 1)
+        XCTAssertFalse(orchestrator.isActiveEnginePlaying)
+    }
+
     func test_realOrchestratorQueueSyncPromotesRetainedIncomingCrossfadeTrack() throws {
         let fixtureURL = try bundledAudioURL()
         let outgoing = makeTrack(id: "crossfade-outgoing", url: fixtureURL, duration: 28.2)

@@ -570,10 +570,15 @@ internal class AndroidPlaybackOrchestrator private constructor(
         setState(AndroidPlaybackOrchestratorState.STOPPED)
     }
 
-    suspend fun skip(index: Int) = withPlaybackOperation { ticket ->
+    /**
+     * [requestedPlay]: null keeps the play intent; true plays the song as soon as it is ready (no
+     * separate play() round trip after the skip: time to first sound); false loads it paused.
+     */
+    suspend fun skip(index: Int, requestedPlay: Boolean? = null) = withPlaybackOperation { ticket ->
         if (index !in queue.indices) {
             throw RejectionException("The track index is out of bounds.", "index_out_of_bounds")
         }
+        requestedPlay?.let { playWhenReady = it }
         // A fade that is only armed (waiting for its start position) has not touched the standby
         // player yet, so a song prepared there stays usable, as on iOS.
         val fadeOnlyArmed = scheduledCrossfadeStartNow != null
@@ -1063,6 +1068,8 @@ internal class AndroidPlaybackOrchestrator private constructor(
         notifySnapshotChanged()
         if (restartsActive) {
             androidXfadeLog("skip restarts active engine index=$index engine=${activeEngine.name}")
+            // A skip asked to load paused stops an engine that was playing.
+            if (!playWhenReady) activeEngine.pause()
             activeEngine.seekTo(positionMs, timeoutMs = prepareTimeoutMs(), ticket = ticket)
             ticket?.ensureActive()
         } else if (!reusesStandby) {

@@ -214,7 +214,7 @@ internal class PingPongPlaybackBackend(
         orchestrator.setQueue(queueStore.snapshot())
         orchestrator.load(item)
     }
-    override suspend fun skip(index: Int) { orchestrator.skip(index) }
+    override suspend fun skip(index: Int, playWhenReady: Boolean?) { orchestrator.skip(index, playWhenReady) }
     override suspend fun skipToNext() { orchestrator.skipToNext() }
     override suspend fun skipToPrevious() { orchestrator.skipToPrevious() }
     override suspend fun seekBy(offsetMs: Long) { orchestrator.seekBy(offsetMs) }

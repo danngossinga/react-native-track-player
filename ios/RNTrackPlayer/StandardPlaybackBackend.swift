@@ -95,7 +95,9 @@ protocol IOSPlaybackBackendRouting: PlaybackBackend {
     func replaceQueue(_ tracks: [Track]) throws
     func clearQueue()
     func load(_ track: Track, completion: @escaping (Result<Int, Error>) -> Void)
-    func skip(to index: Int, initialTime: Double, completion: @escaping (Result<Void, Error>) -> Void)
+    /// `playWhenReady`: nil keeps the play intent; true plays the track as soon as it is ready,
+    /// false loads it paused (saves a separate play() after the skip).
+    func skip(to index: Int, initialTime: Double, playWhenReady: Bool?, completion: @escaping (Result<Void, Error>) -> Void)
     func skipToNext(initialTime: Double, completion: @escaping (Result<Void, Error>) -> Void)
     func skipToPrevious(initialTime: Double, completion: @escaping (Result<Void, Error>) -> Void)
     func play(completion: @escaping (Result<Void, Error>) -> Void)
@@ -700,8 +702,9 @@ final class StandardPlaybackBackend: IOSPlaybackBackendRouting {
         }
     }
 
-    func skip(to index: Int, initialTime: Double, completion: @escaping (Result<Void, Error>) -> Void) {
+    func skip(to index: Int, initialTime: Double, playWhenReady: Bool?, completion: @escaping (Result<Void, Error>) -> Void) {
         onMain {
+            let intent = playWhenReady ?? player.playWhenReady
             let wasIdle = idleWithoutActiveTrack
             beginIdleTrackActivationIfNeeded(wasIdle)
             do {
@@ -712,7 +715,9 @@ final class StandardPlaybackBackend: IOSPlaybackBackendRouting {
                 if wasIdle { idleWithoutActiveTrack = false }
                 let sameIndex = player.currentIndex == index
                 if !sameIndex {
-                    try player.jumpToItem(atIndex: index, playWhenReady: player.playWhenReady)
+                    try player.jumpToItem(atIndex: index, playWhenReady: intent)
+                } else if player.playWhenReady != intent {
+                    player.playWhenReady = intent
                 }
                 publishIdleTrackActivationIfNeeded(wasIdle)
                 if sameIndex || initialTime >= 0 {

@@ -508,12 +508,14 @@ class MusicModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaM
     }
 
     @ReactMethod
-    fun skip(index: Double, initialTime: Double, callback: Promise) {
+    fun skip(index: Double, initialTime: Double, playWhenReady: Double, callback: Promise) {
         scope.launch {
         if (verifyServiceBoundOrReject(callback)) return@launch
 
         completeCommand(callback) {
-            musicService.skip(index.toInt())
+            // -1 keeps the play intent; 0 or 1 sets it before the track loads (no separate play()
+            // round trip after the skip: time to first sound).
+            musicService.skip(index.toInt(), if (playWhenReady < 0) null else playWhenReady > 0)
             if (initialTime >= 0) {
                 musicService.seekTo(initialTime.toFloat())
             }

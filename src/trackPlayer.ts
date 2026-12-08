@@ -211,9 +211,12 @@ export async function removeUpcomingTracks(): Promise<void> {
  *
  * @param index The index of the track to skip to.
  * @param initialPosition (Optional) The initial position to seek to in seconds.
+ * @param playWhenReady (Optional) Play the track as soon as it is ready (`true`) or load it
+ * paused (`false`). Left out, the current play intent is kept. Passing `true` saves the round trip
+ * of a separate `play()` after the skip (time to first sound).
  */
-export async function skip(index: number, initialPosition = -1): Promise<void> {
-  return TrackPlayer.skip(index, initialPosition);
+export async function skip(index: number, initialPosition = -1, playWhenReady?: boolean): Promise<void> {
+  return TrackPlayer.skip(index, initialPosition, playWhenReady === undefined ? -1 : playWhenReady ? 1 : 0);
 }
 
 /**

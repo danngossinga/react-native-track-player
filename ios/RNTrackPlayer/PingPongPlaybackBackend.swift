@@ -314,8 +314,8 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
         orchestrator.load(track: track, completion: completion)
     }
 
-    func skip(to index: Int, initialTime: Double, completion: @escaping (Result<Void, Error>) -> Void) {
-        orchestrator.skip(to: index, initialTime: initialTime, completion: completion)
+    func skip(to index: Int, initialTime: Double, playWhenReady: Bool?, completion: @escaping (Result<Void, Error>) -> Void) {
+        orchestrator.skip(to: index, initialTime: initialTime, playWhenReady: playWhenReady, completion: completion)
     }
 
     func skipToNext(initialTime: Double, completion: @escaping (Result<Void, Error>) -> Void) {

@@ -31,7 +31,8 @@ internal interface AndroidPlaybackBackendRouting : PlaybackBackend {
     fun replaceQueue(items: List<TrackAudioItem>)
     fun clearQueue()
     suspend fun load(item: TrackAudioItem)
-    suspend fun skip(index: Int)
+    /** [playWhenReady]: null keeps the play intent; true plays as soon as ready; false loads paused. */
+    suspend fun skip(index: Int, playWhenReady: Boolean? = null)
     suspend fun skipToNext()
     suspend fun skipToPrevious()
     suspend fun seekBy(offsetMs: Long)
@@ -443,11 +444,12 @@ internal class KotlinAudioPlaybackBackend(
         }
     }
 
-    override suspend fun skip(index: Int) {
+    override suspend fun skip(index: Int, playWhenReady: Boolean?) {
         if (index !in player.items.indices) {
             throw IndexOutOfBoundsException("The track index is out of bounds: $index")
         }
         seekGate.cancel()
+        playWhenReady?.let { player.playWhenReady = it }
         runActivatingOperation(
             publishLogicalActivation = index == player.currentIndex
         ) { _ -> player.jumpToItem(index) }

@@ -52,6 +52,7 @@ RCT_EXTERN_METHOD(removeUpcomingTracks:(RCTPromiseResolveBlock)resolve
 
 RCT_EXTERN_METHOD(skip:(nonnull NSNumber *)trackIndex
                   initialTime:(double)initialTime
+                  playWhenReady:(double)playWhenReady
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject);
 

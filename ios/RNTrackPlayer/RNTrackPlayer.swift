@@ -1286,10 +1286,11 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         }
     }
 
-    @objc(skip:initialTime:resolver:rejecter:)
+    @objc(skip:initialTime:playWhenReady:resolver:rejecter:)
     public func skip(
         to trackIndex: NSNumber,
         initialTime: Double,
+        playWhenReady: Double,
         resolve: @escaping RCTPromiseResolveBlock,
         reject: @escaping RCTPromiseRejectBlock
     ) {
@@ -1299,7 +1300,9 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
 
         print("Skipping to track:", index)
         withActivePlaybackBackendAsync({ backend, completion in
-            backend.skip(to: index, initialTime: initialTime, completion: completion)
+            // -1 keeps the play intent; 0 or 1 sets it before the track loads.
+            let intent: Bool? = playWhenReady < 0 ? nil : playWhenReady > 0
+            backend.skip(to: index, initialTime: initialTime, playWhenReady: intent, completion: completion)
         }) { result in
             switch result {
             case .success:

@@ -988,9 +988,9 @@ class MusicService : HeadlessJsTaskService() {
     }
 
     @MainThread
-    suspend fun skip(index: Int) {
+    suspend fun skip(index: Int, playWhenReady: Boolean? = null) {
         withActivePlaybackBackend { backend ->
-            backend.skip(index)
+            backend.skip(index, playWhenReady)
             if (backend.type == PlaybackBackendType.PING_PONG) {
                 refreshOrchestratedMediaSurface(reason = "skip")
             }

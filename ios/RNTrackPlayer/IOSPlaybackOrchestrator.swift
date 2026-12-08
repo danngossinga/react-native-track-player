@@ -212,6 +212,8 @@ final class IOSPlaybackOrchestrator {
     /// How many skips went back to a position on the active engine that already held the song,
     /// instead of loading it again (read by tests).
     private(set) var activeRestartCount = 0
+    /// Whether the active engine's player is playing (read by tests).
+    var isActiveEnginePlaying: Bool { activeEngine.timeControlStatus == .playing }
 
     var isEndObservationScheduled: Bool {
         return endObserverWorkItem != nil
@@ -727,8 +729,15 @@ final class IOSPlaybackOrchestrator {
         seek(to: max(0, currentTime + offset), completion: completion)
     }
 
-    func skip(to index: Int, initialTime: Double = -1, completion: ((Result<Void, Error>) -> Void)? = nil) {
-        skip(to: index, initialTime: initialTime, reusePreparedStandby: true, completion: completion)
+    /// `playWhenReady`: nil keeps the play intent; true plays the song as soon as it is ready (no
+    /// separate play() round trip after the skip: time to first sound), false loads it paused.
+    func skip(
+        to index: Int,
+        initialTime: Double = -1,
+        playWhenReady: Bool? = nil,
+        completion: ((Result<Void, Error>) -> Void)? = nil
+    ) {
+        skip(to: index, initialTime: initialTime, reusePreparedStandby: true, playWhenReady: playWhenReady, completion: completion)
     }
 
     /// `reusePreparedStandby`: a skip asked for (the fan's tap, next, previous) may start the song
@@ -737,6 +746,7 @@ final class IOSPlaybackOrchestrator {
         to index: Int,
         initialTime: Double,
         reusePreparedStandby: Bool,
+        playWhenReady requestedPlay: Bool? = nil,
         completion: ((Result<Void, Error>) -> Void)?
     ) {
         guard queue.indices.contains(index) else {
@@ -744,7 +754,7 @@ final class IOSPlaybackOrchestrator {
             return
         }
         IOSPlaybackLog.log("skip to=\(index) initialTime=\(initialTime)")
-        let wasPlaying = playWhenReady
+        let wasPlaying = requestedPlay ?? playWhenReady
         // Read before the fade is cancelled: during a fade the song moves between engines, so the
         // active engine is not reused as it is.
         // A scheduled fade whose start has begun (`startingCrossfadeRunId` marks it) has told the
@@ -1175,6 +1185,8 @@ final class IOSPlaybackOrchestrator {
             && promotePreparedStandby(for: index, position: position)
         if restartsActive {
             activeRestartCount += 1
+            // A skip asked to load paused stops an engine that was playing.
+            if !autoPlay { activeEngine.pause() }
             IOSPlaybackLog.log("skip restarts active engine index=\(index)")
         } else if !reusesStandby {
             activeLoadCount += 1

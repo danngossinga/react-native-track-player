@@ -765,6 +765,30 @@ class PlayStartWaitTest {
         }
     }
 
+    @Test
+    fun aSkipAskedToPlayStartsTheSongWithoutASeparatePlay() = runTest {
+        // Time to sound (2026-12-07): the app skipped, waited, then called play(); the skip now
+        // carries the play intent, so the song starts as soon as it is ready.
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(3))
+        runCurrent()
+        assertFalse(rig.orchestrator.playWhenReady)
+        rig.orchestrator.skip(1, requestedPlay = true)
+        runCurrent()
+        assertTrue(rig.orchestrator.playWhenReady)
+        assertEquals(1, rig.orchestrator.currentIndex)
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        assertTrue(rig.a.isPlaying || rig.b.isPlaying)
+
+        // Asked to load paused: the song already playing stops, at the asked song.
+        rig.orchestrator.skip(1, requestedPlay = false)
+        runCurrent()
+        assertFalse(rig.orchestrator.playWhenReady)
+        assertEquals(AndroidPlaybackOrchestratorState.PAUSED, rig.orchestrator.state)
+        assertFalse(rig.a.isPlaying || rig.b.isPlaying)
+        rig.orchestrator.release()
+    }
+
     private class Rig(private val scope: TestScope) {
         val delegate = Recorder()
         val a = Engine("engineA") { scope.currentTime }
