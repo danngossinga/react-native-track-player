@@ -35,6 +35,7 @@ jobs:
               - 'scripts/verify-native-spec-arity.js'
               - 'android/src/main/jni/**'
               - 'ios/RNTrackPlayer/RNTrackPlayerTurboModule.mm'
+              - 'ios/RNTrackPlayer/RNTrackPlayer.swift'
               - 'example/src/**'
               - 'example/**.json'
               - 'example/**.js'
