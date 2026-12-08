@@ -14,6 +14,8 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.RatingCompat
 import android.support.v4.media.session.MediaSessionCompat
@@ -85,6 +87,12 @@ internal class AndroidOrchestratedMediaSurface(
     private var artworkJob: Job? = null
     private var loadingArtworkKey: String? = null
     private var lastSnapshot: AndroidPlaybackSnapshot? = null
+    // Publishes asked within one main-loop turn are merged into one, with the latest snapshot
+    // (a track start asks several times in a row: loading, track change, ready, playing).
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var publishPosted = false
+    private var pendingReason = ""
+    private val publishPlan = MediaSurfacePublishPlan()
     private var ownsActiveControlSurface = false
     private var config = AndroidOrchestratedMediaSurfaceConfig(
         forwardJumpInterval = DEFAULT_JUMP_INTERVAL,
@@ -109,6 +117,7 @@ internal class AndroidOrchestratedMediaSurface(
 
     fun updateConfig(value: AndroidOrchestratedMediaSurfaceConfig) {
         config = value
+        publishPlan.forget()
         lastSnapshot?.let { publish(it, "config") }
     }
 
@@ -152,8 +161,40 @@ internal class AndroidOrchestratedMediaSurface(
         }
     }
 
+    /**
+     * Shows [snapshot] on the media session and notification, on the next main-loop turn: the
+     * caller (often a track start) is not held, and several asks in one turn cost one publish.
+     */
     fun publish(snapshot: AndroidPlaybackSnapshot, reason: String) {
         lastSnapshot = snapshot
+        pendingReason = reason
+        if (publishPosted) return
+        publishPosted = true
+        mainHandler.post {
+            publishPosted = false
+            // `hide` clears the snapshot: a publish asked before it shows nothing.
+            lastSnapshot?.let { publishNow(it, pendingReason) }
+        }
+    }
+
+    /**
+     * Sends every part again on the next turn. For callers that changed the foreground state or
+     * the notification behind the surface's back (the service's empty-notification workaround).
+     */
+    fun republishAll(reason: String) {
+        publishPlan.forget()
+        lastSnapshot?.let { publish(it, reason) }
+    }
+
+    private fun publishNow(snapshot: AndroidPlaybackSnapshot, reason: String) {
+        val artwork = artworkFor(snapshot.currentItem)
+        val item = snapshot.currentItem
+        // Everything the metadata shows; the bitmap compares by identity (a new load is new).
+        val metadataKey = listOf(
+            item?.let { System.identityHashCode(it) }, item?.title, item?.artist, item?.albumTitle,
+            item?.duration, normalizedArtworkKey(item), artwork
+        )
+        val foreground = shouldBeForeground(snapshot)
         try {
             ensureNotificationChannel()
             if (!ownsActiveControlSurface) {
@@ -162,18 +203,28 @@ internal class AndroidOrchestratedMediaSurface(
                 }
                 ownsActiveControlSurface = true
             }
-            mediaSession.setMetadata(buildMetadata(snapshot.currentItem, artworkFor(snapshot.currentItem)))
+            if (publishPlan.metadataChanged(metadataKey)) {
+                mediaSession.setMetadata(buildMetadata(item, artwork))
+            }
             mediaSession.setPlaybackState(buildPlaybackState(snapshot))
 
-            val notification = buildNotification(snapshot)
-            if (shouldBeForeground(snapshot)) {
-                startForeground(notification)
-            } else {
-                stopForegroundButKeepNotification()
-                notificationManager.notify(NOTIFICATION_ID, notification)
+            // Everything the notification shows: metadata, play or pause button, actions, ongoing.
+            val notificationKey = listOf(
+                metadataKey, snapshot.playWhenReady, foreground, normalizedNotificationCapabilities(snapshot)
+            )
+            if (publishPlan.notificationChanged(notificationKey)) {
+                val notification = buildNotification(snapshot)
+                if (foreground) {
+                    startForeground(notification)
+                } else {
+                    stopForegroundButKeepNotification()
+                    notificationManager.notify(NOTIFICATION_ID, notification)
+                }
             }
             maybeLoadArtwork(snapshot.currentItem)
         } catch (error: Exception) {
+            // Nothing tells what was sent: the next publish sends everything.
+            publishPlan.forget()
             runCatching { delegate.onForegroundServiceStartError(error) }
         }
         androidXfadeLog(
@@ -183,6 +234,7 @@ internal class AndroidOrchestratedMediaSurface(
     }
 
     fun hide() {
+        publishPlan.forget()
         artworkJob?.cancel()
         loadingArtworkKey = null
         lastSnapshot = null
@@ -440,6 +492,8 @@ internal class AndroidOrchestratedMediaSurface(
                 service.startForeground(NOTIFICATION_ID, notification)
             }
         } catch (error: Exception) {
+            // Not in the foreground: the next publish tries again.
+            publishPlan.forget()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 error is ForegroundServiceStartNotAllowedException
             ) {

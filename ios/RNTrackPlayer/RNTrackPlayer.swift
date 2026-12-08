@@ -1773,6 +1773,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         if (rejectWhenNotInitialized(reject: reject)) { return }
 
         player.nowPlayingInfoController.clear()
+        lastOrchestratorNowPlayingKey = nil
         resolve(NSNull())
     }
 
@@ -1781,6 +1782,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         if (rejectWhenNotInitialized(reject: reject)) { return }
 
         Metadata.update(for: player, with: metadata)
+        lastOrchestratorNowPlayingKey = nil
         resolve(NSNull())
     }
 
@@ -2061,8 +2063,27 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     func playbackOrchestratorDidUpdateNowPlaying(_ orchestrator: IOSPlaybackOrchestrator) {
         guard playbackBackendAuthority.isAuthoritative(.pingPong, identity: orchestrator),
               orchestrator === playbackOrchestrator else { return }
-        updateNowPlayingForOrchestrator(orchestrator)
+        // A track start asks several times in a row (loading, track change, playing): they are
+        // merged into one update on the next main-queue turn, off the start's own path
+        // (time to sound, 2026-12-07: about 17.5 ms per play on the simulator), like Android.
+        if orchestratorNowPlayingUpdatePosted { return }
+        orchestratorNowPlayingUpdatePosted = true
+        DispatchQueue.main.async { [weak self, weak orchestrator] in
+            guard let self else { return }
+            self.orchestratorNowPlayingUpdatePosted = false
+            guard let orchestrator,
+                  self.playbackBackendAuthority.isAuthoritative(.pingPong, identity: orchestrator),
+                  orchestrator === self.playbackOrchestrator else { return }
+            self.updateNowPlayingForOrchestrator(orchestrator)
+        }
     }
+
+    /// Whether a merged Now Playing update is already queued (main queue only).
+    private var orchestratorNowPlayingUpdatePosted = false
+    /// What the last orchestrator update gave Now Playing as the song (title, artwork...). The
+    /// song's metadata, and its artwork download, are sent again only when it changes; position
+    /// and rate are sent every time. Cleared when something else writes Now Playing.
+    private var lastOrchestratorNowPlayingKey: String?
 
     private func updateNowPlayingForOrchestrator(
         _ orchestrator: IOSPlaybackOrchestrator? = nil,
@@ -2082,7 +2103,16 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         if metadata["duration"] == nil, source.duration > 0 {
             metadata["duration"] = source.duration
         }
-        Metadata.update(for: sourcePlayer, with: metadata)
+        // Each update used to download the artwork again (Metadata.update starts a request).
+        let songKey = [
+            "\(ObjectIdentifier(track))", "\(metadata["title"] ?? "")", "\(metadata["artist"] ?? "")",
+            "\(metadata["album"] ?? "")", "\(metadata["artwork"] ?? "")", "\(metadata["duration"] ?? "")",
+            "\(metadata["isLiveStream"] ?? "")", "\(ObjectIdentifier(sourcePlayer))"
+        ].joined(separator: "\u{1F}")
+        if force || songKey != lastOrchestratorNowPlayingKey {
+            Metadata.update(for: sourcePlayer, with: metadata)
+            lastOrchestratorNowPlayingKey = songKey
+        }
 
         var nowPlayingInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
         nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = source.currentTime

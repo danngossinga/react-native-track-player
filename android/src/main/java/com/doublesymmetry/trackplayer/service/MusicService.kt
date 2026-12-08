@@ -244,6 +244,9 @@ class MusicService : HeadlessJsTaskService() {
         }
         startTask(getTaskConfig(intent))
         startAndStopEmptyNotificationToAvoidANR()
+        // That workaround leaves the foreground: the media surface, which only sends what changed,
+        // must send its notification and foreground state again.
+        orchestratedMediaSurface?.republishAll("start-command")
         return START_STICKY
     }
 
