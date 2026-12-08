@@ -1159,8 +1159,12 @@ final class IOSPlaybackOrchestrator {
         // or paused) goes back to the asked position on that engine instead of loading it again
         // (time to sound, 2026-12-07: about 180 ms on Android, same path here). The standby keeps
         // the next song.
+        // The engine leaves `.ready` at its first play, so a song that has played is `.playing` or
+        // `.paused`; a failed, loading or idle engine loads as before. A fade that is starting has
+        // told the standby to play: that case loads too (both engines reset), as on Android.
         let restartsActive = restartActive && activeEngineIndex == index
-            && activeEngine.state == .ready && activeEngine.isReady
+            && [IOSCrossfadeEngineState.ready, .playing, .paused].contains(activeEngine.state) && activeEngine.isReady
+            && startingCrossfadeRunId == nil && standbyEngine.timeControlStatus == .paused
         let reusesStandby = !restartsActive && reusePreparedStandby
             && promotePreparedStandby(for: index, position: position)
         if restartsActive {
@@ -1182,7 +1186,8 @@ final class IOSPlaybackOrchestrator {
                 if autoPlay {
                     guard self.operationRegistry.performIfCurrent(ticket, perform: {
                         self.currentIndex = index
-                        self.checkpoint(position: position, reason: "load")
+                        // A restart really moved the song back: its checkpoint follows, even to 0.
+                        self.checkpoint(position: position, reason: "load", force: restartsActive)
                         self.playWhenReady = true
                         self.activeEngine.setVolume(self.volume)
                         self.operationRegistry.performAfterCurrentMutation {
@@ -1226,10 +1231,12 @@ final class IOSPlaybackOrchestrator {
                 } else {
                     guard self.operationRegistry.complete(ticket, perform: {
                         self.currentIndex = index
-                        self.checkpoint(position: position, reason: "load")
+                        self.checkpoint(position: position, reason: "load", force: restartsActive)
                         self.playWhenReady = false
                         self.state = .paused
-                        self.freshlyPreparedRunId = currentRunId
+                        // Only an item this load prepared is trusted to start as it is; a restarted
+                        // item may have lived through a system event, so the next play reloads it.
+                        if !restartsActive { self.freshlyPreparedRunId = currentRunId }
                         self.activeEngine.setVolume(self.volume)
                         self.operationRegistry.performAfterCurrentMutation {
                             self.delegate?.playbackOrchestrator(
@@ -1939,10 +1946,12 @@ final class IOSPlaybackOrchestrator {
         checkpoint(position: currentTime, reason: reason)
     }
 
-    private func checkpoint(position: Double, reason: String) {
+    /// `force`: the position is real even at 0 during a load (a restart seeks the held song back),
+    /// so the guard against a load's transient zero does not apply.
+    private func checkpoint(position: Double, reason: String, force: Bool = false) {
         guard hasCurrentItem else { return }
         let safePosition = max(0, position.isFinite ? position : 0)
-        if safePosition == 0,
+        if !force, safePosition == 0,
            let existing = checkpointForCurrentIndex(),
            existing.position > 0,
            state == .loading || state == .seeking || state == .skipping {

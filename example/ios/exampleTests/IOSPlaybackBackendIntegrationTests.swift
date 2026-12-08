@@ -1383,6 +1383,48 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertEqual(orchestrator.state, .playingSingle)
     }
 
+    func test_skipToTheSongAlreadyPausedGoesBackToItsStartAndTheNextPlayStillReloads() throws {
+        // Paused: the skip goes back to the start on the held item without loading. That item has
+        // played and may have lived through a system event, so it is not trusted to start as it is:
+        // the next play keeps the recovery reload (see test_realOrchestratorPlayAfterSystemEvent...).
+        let url = try bundledAudioURL()
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        orchestrator.replaceQueue([makeTrack(id: "restart-paused-0", url: url, duration: 28.2)], currentIndex: 0)
+        let playing = expectation(description: "song playing")
+        orchestrator.play { _ in playing.fulfill() }
+        wait(for: [playing], timeout: 10)
+        let sought = expectation(description: "seek into the song")
+        orchestrator.seek(to: 5) { _ in sought.fulfill() }
+        wait(for: [sought], timeout: 10)
+        orchestrator.pause()
+        orchestrator.checkpointForSystemEvent("audioRouteChange")
+        let loadsBefore = orchestrator.activeLoadCount
+
+        let restarted = expectation(description: "skip to the same song while paused")
+        orchestrator.skip(to: 0) { result in
+            if case .failure(let error) = result { XCTFail("Skip failed: \(error)") }
+            restarted.fulfill()
+        }
+        wait(for: [restarted], timeout: 10)
+        XCTAssertEqual(orchestrator.activeRestartCount, 1)
+        XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore)
+        XCTAssertEqual(orchestrator.state, .paused)
+        XCTAssertFalse(orchestrator.playWhenReady)
+        XCTAssertLessThan(orchestrator.currentTime, 1, "The position, and its checkpoint, go back to the start")
+
+        let played = expectation(description: "play after the restart")
+        orchestrator.play { result in
+            if case .failure(let error) = result { XCTFail("Play failed: \(error)") }
+            played.fulfill()
+        }
+        wait(for: [played], timeout: 10)
+        XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore + 1, "An untrusted paused item keeps the recovery reload")
+        XCTAssertLessThan(orchestrator.currentTime, 2, "The reload starts at the restarted position")
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+    }
+
     func test_realOrchestratorQueueSyncPromotesRetainedIncomingCrossfadeTrack() throws {
         let fixtureURL = try bundledAudioURL()
         let outgoing = makeTrack(id: "crossfade-outgoing", url: fixtureURL, duration: 28.2)
