@@ -1302,6 +1302,10 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         withActivePlaybackBackendAsync({ backend, completion in
             // -1 keeps the play intent; 0 or 1 sets it before the track loads.
             let intent: Bool? = playWhenReady < 0 ? nil : playWhenReady > 0
+            // Asked to play: the audio session is made ready first, as play() does.
+            if intent == true && backend.kind == .pingPong {
+                self.activateAudioSessionForPlayback()
+            }
             backend.skip(to: index, initialTime: initialTime, playWhenReady: intent, completion: completion)
         }) { result in
             switch result {

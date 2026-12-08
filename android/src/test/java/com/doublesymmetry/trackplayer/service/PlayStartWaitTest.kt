@@ -789,6 +789,34 @@ class PlayStartWaitTest {
         rig.orchestrator.release()
     }
 
+    @Test
+    fun aSkipAskedToPlaySetsTheIntentFromItsStartAndKeepsItWhenTheLoadIsSuperseded() = runTest {
+        // Same rule as iOS: the intent is published during the load and a later skip without an
+        // intent (lock-screen next) keeps it.
+        val rig = Rig(this)
+        rig.pausedOnFirstTrack()
+        runCurrent()
+        rig.a.starts = false
+        rig.b.starts = false
+        supervisorScope {
+            val first = async { rig.orchestrator.skip(1, requestedPlay = true) }
+            runCurrent()
+            assertTrue(rig.orchestrator.playWhenReady)
+            rig.a.starts = true
+            rig.b.starts = true
+            val second = async { rig.orchestrator.skip(2) }
+            runCurrent()
+            advanceTimeBy(25L)
+            runCurrent()
+            runCatching { first.await() }
+            second.await()
+        }
+        assertTrue(rig.orchestrator.playWhenReady)
+        assertEquals(2, rig.orchestrator.currentIndex)
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        rig.orchestrator.release()
+    }
+
     private class Rig(private val scope: TestScope) {
         val delegate = Recorder()
         val a = Engine("engineA") { scope.currentTime }

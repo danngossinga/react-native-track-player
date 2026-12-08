@@ -1495,6 +1495,34 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertFalse(orchestrator.isActiveEnginePlaying)
     }
 
+    func test_skipAskedToPlayAPausedHeldSongReloadsItAndSetsTheIntentAtOnce() throws {
+        // A paused item may have lived through a system event: a skip asked to play it reloads it,
+        // like play(), instead of starting it as it is. The intent is set from the skip's start.
+        let url = try bundledAudioURL()
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        orchestrator.replaceQueue([makeTrack(id: "play-intent-paused-0", url: url, duration: 28.2)], currentIndex: 0)
+        let playing = expectation(description: "song playing")
+        orchestrator.play { _ in playing.fulfill() }
+        wait(for: [playing], timeout: 10)
+        orchestrator.pause()
+        orchestrator.checkpointForSystemEvent("audioRouteChange")
+        let loadsBefore = orchestrator.activeLoadCount
+        let restartsBefore = orchestrator.activeRestartCount
+
+        let started = expectation(description: "skip asked to play the paused song")
+        orchestrator.skip(to: 0, playWhenReady: true) { result in
+            if case .failure(let error) = result { XCTFail("Skip failed: \(error)") }
+            started.fulfill()
+        }
+        XCTAssertTrue(orchestrator.playWhenReady, "The intent holds from the skip's start, as on Android")
+        wait(for: [started], timeout: 10)
+        XCTAssertEqual(orchestrator.activeRestartCount, restartsBefore)
+        XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore + 1, "The paused item is reloaded, as play() does")
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+    }
+
     func test_realOrchestratorQueueSyncPromotesRetainedIncomingCrossfadeTrack() throws {
         let fixtureURL = try bundledAudioURL()
         let outgoing = makeTrack(id: "crossfade-outgoing", url: fixtureURL, duration: 28.2)

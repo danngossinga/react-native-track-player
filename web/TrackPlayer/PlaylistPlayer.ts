@@ -99,9 +99,10 @@ export class PlaylistPlayer extends Player {
       throw new Error('index out of bounds');
     }
 
+    // A pause is applied before the move (nothing sounds from the old place), a play after.
+    if (playWhenReady === 0) await this.pause();
     await this.goToIndex(index, initialPosition);
     if (playWhenReady === 1) await this.play();
-    else if (playWhenReady === 0) await this.pause();
   }
 
   public async skipToNext(initialPosition?: number) {

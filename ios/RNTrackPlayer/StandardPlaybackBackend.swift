@@ -723,14 +723,17 @@ final class StandardPlaybackBackend: IOSPlaybackBackendRouting {
                 let sameIndex = player.currentIndex == index
                 if !sameIndex {
                     try player.jumpToItem(atIndex: index, playWhenReady: intent)
-                } else if player.playWhenReady != intent {
-                    player.playWhenReady = intent
+                } else if !intent && player.playWhenReady {
+                    // Same song asked paused: paused before its seek, so nothing sounds from the old place.
+                    player.playWhenReady = false
                 }
                 publishIdleTrackActivationIfNeeded(wasIdle)
                 if sameIndex || initialTime >= 0 {
                     // jumpToItem on the same item emits its own seek(0). Issue
                     // only the requested seek, and wait for its real callback.
                     enqueueSeek(to: initialTime >= 0 ? initialTime : 0, completion: completion)
+                    // Same song asked to play: started once its seek is asked, not before.
+                    if sameIndex && intent && !player.playWhenReady { player.playWhenReady = true }
                 } else {
                     completion(.success(()))
                 }

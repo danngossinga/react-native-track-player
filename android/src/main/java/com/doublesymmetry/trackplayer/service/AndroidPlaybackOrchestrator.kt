@@ -578,11 +578,13 @@ internal class AndroidPlaybackOrchestrator private constructor(
         if (index !in queue.indices) {
             throw RejectionException("The track index is out of bounds.", "index_out_of_bounds")
         }
-        requestedPlay?.let { playWhenReady = it }
         // A fade that is only armed (waiting for its start position) has not touched the standby
         // player yet, so a song prepared there stays usable, as on iOS.
         val fadeOnlyArmed = scheduledCrossfadeStartNow != null
         cancelCrossfade("skip", promoteIncoming = false, keepStandby = fadeOnlyArmed)
+        // Set after the cancel, which reads the current intent; from here it holds for the load,
+        // as on iOS.
+        requestedPlay?.let { playWhenReady = it }
         startTrackAt(
             index,
             0L,

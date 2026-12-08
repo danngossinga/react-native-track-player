@@ -762,12 +762,18 @@ final class IOSPlaybackOrchestrator {
         crossfadeMutationLock.lock()
         let fadeStarting = scheduledCrossfade.map { $0.runId == startingCrossfadeRunId } ?? false
         crossfadeMutationLock.unlock()
-        let mayRestartActive = reusePreparedStandby && !fadeStarting
+        // A skip asked to play a paused player must not start the paused item as it is: it may have
+        // lived through a system event, and a paused item keeps the recovery reload (as play()).
+        let startsFromPause = requestedPlay == true && !playWhenReady
+        let mayRestartActive = reusePreparedStandby && !fadeStarting && !startsFromPause
             && state != .crossfading && state != .pausedDuringCrossfade
         operationRegistry.invalidateAll(reason: "skip")
         emitCrossfadeCancellationIfNeeded(errorCode: "skip")
         cancelActiveCrossfade(errorCode: "skip")
         cancelAllWork()
+        // The intent applies from the skip's start, as play() sets it at once and as on Android:
+        // published during the load, kept by a superseding skip and after a failed load.
+        if let requestedPlay { playWhenReady = requestedPlay }
         state = .skipping
         emitStateIfNeeded()
         loadIndex(

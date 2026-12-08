@@ -449,10 +449,12 @@ internal class KotlinAudioPlaybackBackend(
             throw IndexOutOfBoundsException("The track index is out of bounds: $index")
         }
         seekGate.cancel()
-        playWhenReady?.let { player.playWhenReady = it }
+        // A pause is applied before the jump (nothing sounds from the old place), a play after.
+        if (playWhenReady == false) player.playWhenReady = false
         runActivatingOperation(
             publishLogicalActivation = index == player.currentIndex
         ) { _ -> player.jumpToItem(index) }
+        if (playWhenReady == true) player.playWhenReady = true
     }
     override suspend fun skipToNext() {
         seekGate.cancel()
