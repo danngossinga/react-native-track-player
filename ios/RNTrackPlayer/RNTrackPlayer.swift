@@ -388,7 +388,15 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         return playbackBackendAuthority.isAuthoritative(.pingPong, identity: playbackOrchestrator)
     }
 
+    /// The queue of the authoritative backend. In ping-pong mode the tracks live only in
+    /// the orchestrator: the shared `player` never receives them (see
+    /// PingPongPlaybackBackend), so its `items` are not the queue there.
     private func playerTracks() -> [Track] {
+        if hasInitialized,
+           let backend = playbackBackendFacade?.currentBackend as? IOSPlaybackBackendRouting,
+           backend.kind == .pingPong {
+            return backend.queue
+        }
         return player.items.compactMap { $0 as? Track }
     }
 
@@ -511,7 +519,9 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
                     }
                 },
                 initiallyAuthoritative: initiallyAuthoritative,
-                queueProvider: { [weak queuePlayer] in
+                // As a handoff candidate it takes the queue of the standard player
+                // it replaces; that player is the shared `player` at this point.
+                incomingQueueProvider: { [weak queuePlayer] in
                     queuePlayer?.items.compactMap { $0 as? Track } ?? []
                 }
             )
@@ -1063,7 +1073,9 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         center.nextTrackCommand.isEnabled = configuredCapabilityValues.contains(Capability.next.rawValue)
             && hasCurrentItem
             && logicalIndex >= 0
-            && logicalIndex < queuePlayer.items.count - 1
+            && logicalIndex < (backendKind == .pingPong
+                ? orchestrator.queueSnapshot.count
+                : queuePlayer.items.count) - 1
         center.previousTrackCommand.isEnabled = configuredCapabilityValues.contains(Capability.previous.rawValue)
             && hasCurrentItem
             && logicalIndex > 0
@@ -1765,7 +1777,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         if (rejectWhenNotInitialized(reject: reject)) { return }
         if (rejectWhenTrackIndexOutOfBounds(index: index, reject: reject)) { return }
 
-        let track : Track = player.items[index] as! Track;
+        let track: Track = playerTracks()[index]
         track.updateMetadata(dictionary: metadata)
 
         if ((useOrchestratedCrossfade && playbackOrchestrator.currentIndex == index) || (!useOrchestratedCrossfade && player.currentIndex == index)) {
@@ -2019,7 +2031,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
             lastIndex: lastIndex,
             lastTrack: lastTrack,
             lastPosition: lastPosition,
-            queue: player.items.compactMap { $0 as? Track }
+            queue: orchestrator.queueSnapshot
         )
         emit(event: EventType.PlaybackActiveTrackChanged, body: activeTrackBody)
 
@@ -2081,8 +2093,9 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         guard force || playbackBackendAuthority.isAuthoritative(.pingPong, identity: source) else { return }
         guard autoUpdateNowPlayingInfo else { return }
         let index = source.currentIndex
-        guard index >= 0 && index < sourcePlayer.items.count,
-              let track = sourcePlayer.items[index] as? Track else { return }
+        let queue = source.queueSnapshot
+        guard queue.indices.contains(index) else { return }
+        let track = queue[index]
 
         var metadata = track.toObject()
         metadata["elapsedTime"] = source.currentTime
