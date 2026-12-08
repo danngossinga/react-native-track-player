@@ -1299,6 +1299,171 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertEqual(preparations, 3, "Previous-track preparation must still select the other track")
     }
 
+    /// Time to sound (2026-12-07): a tap on the next song, already preloaded on the standby
+    /// engine, reset both engines and loaded it again (about 145 ms on the simulator). The ready
+    /// standby now becomes the active engine and plays, with no new load; another song loads.
+    func test_skipToThePreloadedSongPlaysTheReadyStandbyWithoutLoadingAgain() throws {
+        let url = try bundledAudioURL()
+        let preloaded = expectation(description: "automatic standby preload finished")
+        var preparations = 0
+        let orchestrator = IOSPlaybackOrchestrator(standbyPrepareOperation: { engine, track, position, completion in
+            preparations += 1
+            let first = preparations == 1
+            engine.prepare(track: track, position: position) { result in
+                completion(result)
+                if first { DispatchQueue.main.async { preloaded.fulfill() } }
+            }
+        })
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        // Two songs: after the skip there is no next song to preload, so the state settles.
+        orchestrator.replaceQueue((0..<2).map { makeTrack(id: "skip-reuse-\($0)", url: url, duration: 28.2) }, currentIndex: 0)
+        let playing = expectation(description: "first song playing")
+        orchestrator.play { result in
+            if case .failure(let error) = result { XCTFail("Playback failed: \(error)") }
+            playing.fulfill()
+        }
+        wait(for: [playing, preloaded], timeout: 10)
+        let loadsBefore = orchestrator.activeLoadCount
+
+        let skipped = expectation(description: "skip to the preloaded song")
+        orchestrator.skip(to: 1) { result in
+            if case .failure(let error) = result { XCTFail("Skip failed: \(error)") }
+            skipped.fulfill()
+        }
+        wait(for: [skipped], timeout: 10)
+        XCTAssertEqual(orchestrator.preparedStandbyPromotionCount, 1)
+        XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore, "The preloaded song must not load again")
+        XCTAssertEqual(orchestrator.currentIndex, 1)
+        XCTAssertTrue(orchestrator.playWhenReady)
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+
+        let back = expectation(description: "skip to a song the standby does not hold")
+        orchestrator.skip(to: 0) { result in
+            if case .failure(let error) = result { XCTFail("Skip failed: \(error)") }
+            back.fulfill()
+        }
+        wait(for: [back], timeout: 10)
+        XCTAssertEqual(orchestrator.preparedStandbyPromotionCount, 1, "A song the standby does not hold loads as before")
+        XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore + 1)
+        XCTAssertEqual(orchestrator.currentIndex, 0)
+    }
+
+    func test_skipToTheSongAlreadyPlayingGoesBackToItsStartWithoutLoadingAgain() throws {
+        // Time to sound (2026-12-07): replaying the same song used to reset both engines and load
+        // it again; the active engine already holds it, so going back to the start is enough.
+        let url = try bundledAudioURL()
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        // One song: no next song to preload, so the state settles.
+        orchestrator.replaceQueue([makeTrack(id: "restart-0", url: url, duration: 28.2)], currentIndex: 0)
+        let playing = expectation(description: "song playing")
+        orchestrator.play { result in
+            if case .failure(let error) = result { XCTFail("Playback failed: \(error)") }
+            playing.fulfill()
+        }
+        wait(for: [playing], timeout: 10)
+        let sought = expectation(description: "seek into the song")
+        orchestrator.seek(to: 5) { _ in sought.fulfill() }
+        wait(for: [sought], timeout: 10)
+        let loadsBefore = orchestrator.activeLoadCount
+
+        let restarted = expectation(description: "skip to the same song")
+        orchestrator.skip(to: 0) { result in
+            if case .failure(let error) = result { XCTFail("Skip failed: \(error)") }
+            restarted.fulfill()
+        }
+        wait(for: [restarted], timeout: 10)
+        XCTAssertEqual(orchestrator.activeRestartCount, 1)
+        XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore, "The song already held must not load again")
+        XCTAssertLessThan(orchestrator.currentTime, 1)
+        XCTAssertEqual(orchestrator.currentIndex, 0)
+        XCTAssertTrue(orchestrator.playWhenReady)
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+    }
+
+    func test_skipToTheSongAlreadyPausedGoesBackToItsStartAndTheNextPlayStillReloads() throws {
+        // Paused: the skip goes back to the start on the held item without loading. That item has
+        // played and may have lived through a system event, so it is not trusted to start as it is:
+        // the next play keeps the recovery reload (see test_realOrchestratorPlayAfterSystemEvent...).
+        let url = try bundledAudioURL()
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        orchestrator.replaceQueue([makeTrack(id: "restart-paused-0", url: url, duration: 28.2)], currentIndex: 0)
+        let playing = expectation(description: "song playing")
+        orchestrator.play { _ in playing.fulfill() }
+        wait(for: [playing], timeout: 10)
+        let sought = expectation(description: "seek into the song")
+        orchestrator.seek(to: 5) { _ in sought.fulfill() }
+        wait(for: [sought], timeout: 10)
+        orchestrator.pause()
+        orchestrator.checkpointForSystemEvent("audioRouteChange")
+        let loadsBefore = orchestrator.activeLoadCount
+
+        let restarted = expectation(description: "skip to the same song while paused")
+        orchestrator.skip(to: 0) { result in
+            if case .failure(let error) = result { XCTFail("Skip failed: \(error)") }
+            restarted.fulfill()
+        }
+        wait(for: [restarted], timeout: 10)
+        XCTAssertEqual(orchestrator.activeRestartCount, 1)
+        XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore)
+        XCTAssertEqual(orchestrator.state, .paused)
+        XCTAssertFalse(orchestrator.playWhenReady)
+        XCTAssertLessThan(orchestrator.currentTime, 1, "The position, and its checkpoint, go back to the start")
+
+        let played = expectation(description: "play after the restart")
+        orchestrator.play { result in
+            if case .failure(let error) = result { XCTFail("Play failed: \(error)") }
+            played.fulfill()
+        }
+        wait(for: [played], timeout: 10)
+        XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore + 1, "An untrusted paused item keeps the recovery reload")
+        XCTAssertLessThan(orchestrator.currentTime, 2, "The reload starts at the restarted position")
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+    }
+
+    func test_skipToTheSongAlreadyPlayingStillRestartsAfterACompletedCrossfade() throws {
+        // A finished fade must not leave a mark that stops later restarts (review, 2026-12-08).
+        let url = try bundledAudioURL()
+        let outgoing = makeTrack(id: "restart-after-fade-0", url: url, duration: 28.2)
+        let incoming = makeTrack(id: "restart-after-fade-1", url: url, duration: 28.2)
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        orchestrator.replaceQueue([outgoing, incoming], currentIndex: 0)
+        let played = expectation(description: "first song playing")
+        orchestrator.play { _ in played.fulfill() }
+        wait(for: [played], timeout: 10)
+        let prepared = expectation(description: "fade target prepared")
+        orchestrator.prepareCrossfade(previous: false, seekTo: 0) { result in
+            if case .failure(let error) = result { XCTFail("Prepare failed: \(error)") }
+            prepared.fulfill()
+        }
+        wait(for: [prepared], timeout: 10)
+        let faded = expectation(description: "fade completed")
+        orchestrator.crossFade(fadeDuration: 500, fadeInterval: 50, fadeToVolume: 1, waitUntil: 0) { result in
+            if case .failure(let error) = result { XCTFail("Fade failed: \(error)") }
+            faded.fulfill()
+        }
+        wait(for: [faded], timeout: 10)
+        XCTAssertEqual(orchestrator.currentIndex, 1)
+        let loadsBefore = orchestrator.activeLoadCount
+
+        let restarted = expectation(description: "skip to the song the fade brought in")
+        orchestrator.skip(to: 1) { result in
+            if case .failure(let error) = result { XCTFail("Skip failed: \(error)") }
+            restarted.fulfill()
+        }
+        wait(for: [restarted], timeout: 10)
+        XCTAssertEqual(orchestrator.activeRestartCount, 1)
+        XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore)
+        XCTAssertEqual(orchestrator.currentIndex, 1)
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+    }
+
     func test_realOrchestratorQueueSyncPromotesRetainedIncomingCrossfadeTrack() throws {
         let fixtureURL = try bundledAudioURL()
         let outgoing = makeTrack(id: "crossfade-outgoing", url: fixtureURL, duration: 28.2)

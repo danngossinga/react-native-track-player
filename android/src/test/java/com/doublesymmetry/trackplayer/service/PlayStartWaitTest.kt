@@ -183,7 +183,10 @@ class PlayStartWaitTest {
         for (load in listOf(false, true)) {
             val rig = Rig(this)
             rig.pausedOnFirstTrack()
+            // Neither player starts: a skip to the next song plays it on the standby player, which
+            // already holds it (time to sound, 2026-12-07).
             rig.a.starts = false
+            rig.b.starts = false
             supervisorScope {
                 val play = async { rig.orchestrator.play() }
                 advanceTimeBy(1_000L)
@@ -198,6 +201,7 @@ class PlayStartWaitTest {
                 runCurrent()
                 assertFalse(newer.isCompleted)
                 rig.a.starts = true
+                rig.b.starts = true
                 advanceTimeBy(25L)
                 assertEquals("ok", this@runTest.code(newer))
             }
@@ -214,7 +218,10 @@ class PlayStartWaitTest {
             rig.orchestrator.setQueue(rig.items(3))
             rig.orchestrator.play()
             runCurrent()
+            // Neither player starts: the skip plays the next song on the standby player, which
+            // already holds it (time to sound, 2026-12-07).
             rig.a.starts = false
+            rig.b.starts = false
             supervisorScope {
                 val command = async {
                     if (load) rig.orchestrator.load(rig.items(1)[0]) else rig.orchestrator.skip(1)
@@ -692,6 +699,72 @@ class PlayStartWaitTest {
         rig.orchestrator.release()
     }
 
+    // Time to sound (2026-12-07): a tap on the next song, already preloaded on the standby
+    // player, reset both players and loaded it again (about 100 ms on the emulator). The ready
+    // standby now becomes the active player, as at the end of a crossfade, with no new load.
+    @Test
+    fun aSkipToThePreloadedSongPlaysItWithoutLoadingItAgain() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        assertTrue("The next song is preloaded.", rig.b.isPreparedFor(rig.lastItems[1]))
+        val loadsBefore = rig.a.prepares + rig.b.prepares
+        rig.orchestrator.skip(1)
+        runCurrent()
+        // One load only: the outgoing player (a) preloading song 2, nothing for song 1.
+        assertEquals(loadsBefore + 1, rig.a.prepares + rig.b.prepares)
+        assertTrue("The preloaded player plays the song.", rig.b.isPlaying)
+        assertFalse(rig.a.playWhenReady)
+        assertEquals(1, rig.orchestrator.currentIndex)
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        // The outgoing player now preloads the song after it.
+        assertTrue(rig.a.isPreparedFor(rig.lastItems[2]))
+
+        // A song the standby does not hold (it now holds the song after the new one) loads.
+        val loadsOnA = rig.a.prepares
+        val loadsOnB = rig.b.prepares
+        rig.orchestrator.skip(0)
+        runCurrent()
+        // The active player (b) loads song 0, then the standby (a) preloads song 1.
+        assertEquals(loadsOnB + 1, rig.b.prepares)
+        assertTrue(rig.b.isPreparedFor(rig.lastItems[0]))
+        assertTrue(rig.b.isPlaying)
+        assertEquals(loadsOnA + 1, rig.a.prepares)
+        assertEquals(0, rig.orchestrator.currentIndex)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aSkipToTheSongAlreadyPlayingGoesBackToItsStartWithoutLoadingItAgain() = runTest {
+        // Time to sound (2026-12-07): replaying the same song used to reset both players and load
+        // it again; the active player already holds it, so going back to the start is enough.
+        for (paused in listOf(false, true)) {
+            val rig = Rig(this)
+            rig.orchestrator.setQueue(rig.items(3))
+            rig.orchestrator.play()
+            runCurrent()
+            if (paused) rig.orchestrator.pause()
+            rig.a.seekTo(4_000L, 0L, null)
+            val loadsBefore = rig.a.prepares + rig.b.prepares
+            rig.orchestrator.skip(0)
+            runCurrent()
+            assertEquals("No load for the song already held, nor for the next one", loadsBefore, rig.a.prepares + rig.b.prepares)
+            assertEquals(0L, rig.a.positionMs)
+            assertTrue(rig.a.isPreparedFor(rig.lastItems[0]))
+            assertTrue("The next song stays preloaded.", rig.b.isPreparedFor(rig.lastItems[1]))
+            assertEquals(0, rig.orchestrator.currentIndex)
+            if (paused) {
+                assertFalse(rig.a.playWhenReady)
+                assertEquals(AndroidPlaybackOrchestratorState.PAUSED, rig.orchestrator.state)
+            } else {
+                assertTrue(rig.a.isPlaying)
+                assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+            }
+            rig.orchestrator.release()
+        }
+    }
+
     private class Rig(private val scope: TestScope) {
         val delegate = Recorder()
         val a = Engine("engineA") { scope.currentTime }
@@ -741,6 +814,8 @@ class PlayStartWaitTest {
         var ended = false
         var error: String? = null
         var failed = false
+        /** How many times this player loaded a song. */
+        var prepares = 0
 
         override val positionMs get() = position
         override val durationMs get() = preparedItem?.duration ?: 0L
@@ -758,6 +833,7 @@ class PlayStartWaitTest {
         override fun isPreparedFor(item: TrackAudioItem) = preparedItem === item
         override suspend fun prepare(item: TrackAudioItem, positionMs: Long, timeoutMs: Long, ticket: PlaybackOperationTicket?) {
             generation += 1
+            prepares += 1
             ended = false
             playWhenReady = false
             preparedItem = item
