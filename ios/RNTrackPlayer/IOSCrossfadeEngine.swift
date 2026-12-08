@@ -192,11 +192,32 @@ final class IOSCrossfadeEngine {
         player.volume = max(0, min(1, volume))
     }
 
-    func prepare(track: Track, position: Double, completion: @escaping (Result<Void, Error>) -> Void) {
-        IOSPlaybackLog.log("\(name) prepare start title=\(track.title ?? "unknown") position=\(position)")
+    /// Asks the player to play an item from its start as soon as it can (`startAt` of `prepare`).
+    struct EarlyStart {
+        let rate: Float
+        let volume: Float
+    }
+
+    /// Positions at or under this (s) count as "from the start": an early start skips the seek.
+    static let earlyStartPositionSeconds: Double = 0.05
+
+    /// Loads `track` at `position`. With `startAt` and a position at the start, the item is told to
+    /// play as soon as it is put in the player, at that rate and volume, and readiness skips the
+    /// seek to 0 and the preroll (time to first sound, 2026-12-08: AVPlayer turned the item ready
+    /// only once its second 4 s segment had arrived, about 120 ms after the first, and the preroll
+    /// could wait for it too; Android starts once `playBuffer` seconds have arrived, so this is
+    /// the same start rule). The caller still calls `play`, which then only waits for `.playing`.
+    func prepare(
+        track: Track,
+        position: Double,
+        startAt: EarlyStart? = nil,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        IOSPlaybackLog.log("\(name) prepare start title=\(track.title ?? "unknown") position=\(position) early=\(startAt != nil)")
         reset()
         generation += 1
         state = .loading
+        let earlyStart = position <= Self.earlyStartPositionSeconds ? startAt : nil
         let currentGeneration = generation
         let asset = AVURLAsset(url: track.url.value, options: track.getAssetOptions())
         pendingAsset = asset
@@ -227,13 +248,25 @@ final class IOSCrossfadeEngine {
                 item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
                 self.pendingAsset = nil
                 self.player.replaceCurrentItem(with: item)
-                self.player.volume = 0
+                if let earlyStart = earlyStart {
+                    // Told to play now: AVPlayer starts on its own once the item can play.
+                    self.player.volume = max(0, min(1, earlyStart.volume))
+                    self.player.playImmediately(atRate: max(earlyStart.rate, 0.1))
+                    self.settleAfterStart(generation: currentGeneration)
+                } else {
+                    self.player.volume = 0
+                }
 
                 self.waitForReadyItem(item: item, generation: currentGeneration) { [weak self] result in
                     guard let self = self, self.generation == currentGeneration else { return }
                     switch result {
                     case .failure(let error):
                         completion(.failure(error))
+                    case .success where earlyStart != nil:
+                        // Already playing from the start: no seek to 0 and no preroll to wait for.
+                        item.preferredForwardBufferDuration = Self.playingForwardBufferSeconds
+                        IOSPlaybackLog.log("\(self.name) prepare end early duration=\(self.duration) buffered=\(self.bufferedPosition)")
+                        completion(.success(()))
                     case .success:
                         self.seek(to: position) { [weak self] seekResult in
                             guard let self = self, self.generation == currentGeneration else { return }

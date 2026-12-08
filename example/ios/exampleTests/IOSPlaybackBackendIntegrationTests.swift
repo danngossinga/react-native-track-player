@@ -1219,6 +1219,70 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         engine.reset()
     }
 
+    /// A load asked to play from the start is told to play as soon as it is in the player
+    /// (time to first sound: no wait for a seek to 0 or a preroll); a load at another position,
+    /// or not asked to play, stays paused until `play`.
+    func test_engineAskedToPlayFromTheStartIsPlayingWhenPrepared() throws {
+        let fixtureURL = try bundledAudioURL()
+        let track = makeTrack(id: "early-start", url: fixtureURL, duration: 28.2)
+        let engine = IOSCrossfadeEngine(name: "early-start")
+
+        func prepare(position: Double, startAt: IOSCrossfadeEngine.EarlyStart?) throws {
+            let prepared = expectation(description: "engine prepared at \(position)")
+            let result = ObjectBox<Result<Void, Error>>()
+            engine.prepare(track: track, position: position, startAt: startAt) {
+                result.value = $0
+                prepared.fulfill()
+            }
+            wait(for: [prepared], timeout: 10)
+            if case .failure(let error) = try XCTUnwrap(result.value) {
+                XCTFail("engine failed to prepare: \(error)")
+            }
+        }
+
+        let early = IOSCrossfadeEngine.EarlyStart(rate: 1, volume: 0)
+        try prepare(position: 0, startAt: early)
+        XCTAssertNotEqual(engine.timeControlStatus, .paused, "asked to play from the start: already started")
+        XCTAssertEqual(engine.forwardBufferSeconds, IOSCrossfadeEngine.playingForwardBufferSeconds)
+
+        try prepare(position: 5, startAt: early)
+        XCTAssertEqual(engine.timeControlStatus, .paused, "another position keeps the seek, then plays on play")
+        XCTAssertEqual(engine.currentTime, 5, accuracy: 0.5)
+
+        try prepare(position: 0, startAt: nil)
+        XCTAssertEqual(engine.timeControlStatus, .paused, "a load not asked to play stays paused")
+        engine.reset()
+    }
+
+    /// In pingPong mode the shared queue player only holds the queue: a new queue must not make its
+    /// own AVPlayer load the first song too (it fetched the start of the song twice).
+    func test_pingPongQueueChangeLeavesTheSharedQueuePlayerSilent() throws {
+        let fixtureURL = try bundledAudioURL()
+        let first = makeTrack(id: "silent-store-1", url: fixtureURL, duration: 28.2)
+        let second = makeTrack(id: "silent-store-2", url: fixtureURL, duration: 28.2)
+        let player = QueuedAudioPlayer()
+        let orchestrator = IOSPlaybackOrchestrator()
+        let backend = PingPongPlaybackBackend(
+            player: player,
+            orchestrator: orchestrator,
+            transitionGenerationSidecar: PlaybackTransitionGenerationSidecar(),
+            onCommitted: { _, _ in },
+            onActivated: { _ in },
+            onDisposed: { _, _ in },
+            initiallyAuthoritative: true,
+            queueProvider: { [weak player] in player?.items.compactMap { $0 as? Track } ?? [] }
+        )
+
+        try backend.replaceQueue([first, second])
+        XCTAssertEqual(player.items.count, 2, "the queue stays in the shared player")
+        XCTAssertEqual(player.playerState, .stopped, "its own AVPlayer does not load the first song")
+
+        try backend.remove(at: [0])
+        XCTAssertEqual(player.items.count, 1)
+        XCTAssertEqual(player.playerState, .stopped, "nor the song that becomes current")
+        XCTAssertNoThrow(try backend.dispose())
+    }
+
     /// An item loads with the app's playBuffer as forward buffer; 0 becomes the smallest positive
     /// one, because AVPlayer reads 0 as "choose for me", which would buffer more.
     func test_itemLoadsWithThePlayBufferAsForwardBuffer() {
