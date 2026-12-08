@@ -125,6 +125,13 @@ protocol IOSPlaybackBackendRouting: PlaybackBackend {
     func cancelScheduledCrossfade(reason: String) -> Bool
 }
 
+extension IOSPlaybackBackendRouting {
+    /// A skip that keeps the play intent (the callers before the intent existed).
+    func skip(to index: Int, initialTime: Double, completion: @escaping (Result<Void, Error>) -> Void) {
+        skip(to: index, initialTime: initialTime, playWhenReady: nil, completion: completion)
+    }
+}
+
 struct IOSPlaybackErrorSnapshot: Equatable {
     let message: String?
     let code: String?
