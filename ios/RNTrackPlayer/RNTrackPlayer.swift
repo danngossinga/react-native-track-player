@@ -1773,7 +1773,6 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         if (rejectWhenNotInitialized(reject: reject)) { return }
 
         player.nowPlayingInfoController.clear()
-        lastOrchestratorNowPlayingKey = nil
         resolve(NSNull())
     }
 
@@ -1782,7 +1781,6 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         if (rejectWhenNotInitialized(reject: reject)) { return }
 
         Metadata.update(for: player, with: metadata)
-        lastOrchestratorNowPlayingKey = nil
         resolve(NSNull())
     }
 
@@ -2080,10 +2078,6 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
 
     /// Whether a merged Now Playing update is already queued (main queue only).
     private var orchestratorNowPlayingUpdatePosted = false
-    /// What the last orchestrator update gave Now Playing as the song (title, artwork...). The
-    /// song's metadata, and its artwork download, are sent again only when it changes; position
-    /// and rate are sent every time. Cleared when something else writes Now Playing.
-    private var lastOrchestratorNowPlayingKey: String?
 
     private func updateNowPlayingForOrchestrator(
         _ orchestrator: IOSPlaybackOrchestrator? = nil,
@@ -2103,16 +2097,9 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         if metadata["duration"] == nil, source.duration > 0 {
             metadata["duration"] = source.duration
         }
-        // Each update used to download the artwork again (Metadata.update starts a request).
-        let songKey = [
-            "\(ObjectIdentifier(track))", "\(metadata["title"] ?? "")", "\(metadata["artist"] ?? "")",
-            "\(metadata["album"] ?? "")", "\(metadata["artwork"] ?? "")", "\(metadata["duration"] ?? "")",
-            "\(metadata["isLiveStream"] ?? "")", "\(ObjectIdentifier(sourcePlayer))"
-        ].joined(separator: "\u{1F}")
-        if force || songKey != lastOrchestratorNowPlayingKey {
-            Metadata.update(for: sourcePlayer, with: metadata)
-            lastOrchestratorNowPlayingKey = songKey
-        }
+        // Sent every time (nothing else is trusted to have kept it); the artwork comes from
+        // Metadata's cache instead of a new download.
+        Metadata.update(for: sourcePlayer, with: metadata)
 
         var nowPlayingInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
         nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = source.currentTime

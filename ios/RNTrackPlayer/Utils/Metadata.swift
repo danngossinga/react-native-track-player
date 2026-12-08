@@ -12,6 +12,14 @@ import SwiftAudioEx
 
 struct Metadata {
     private static var currentImageTask: URLSessionDataTask?
+    // The last artwork downloaded, by address. Now Playing is updated many times per song (each
+    // state change, each second while playing): each update used to download the artwork again
+    // (time to sound, 2026-12-07). A failed download is not kept, so the next update retries,
+    // like Android. Guarded by `artworkLock`: callers run on the main and the module queues, and
+    // downloads finish on URLSession's queue.
+    private static let artworkLock = NSLock()
+    private static var cachedArtworkURL: URL?
+    private static var cachedArtwork: MPMediaItemArtwork?
 
     static func update(for player: AudioPlayer, with metadata: [String: Any]) {
         currentImageTask?.cancel()
@@ -44,11 +52,25 @@ struct Metadata {
         player.nowPlayingInfoController.set(keyValues: ret)
         
         if let artworkURL = MediaURL(object: metadata["artwork"]) {
-            currentImageTask = URLSession.shared.dataTask(with: artworkURL.value, completionHandler: { [weak player] (data, _, error) in
+            let url = artworkURL.value
+            artworkLock.lock()
+            let cached = cachedArtworkURL == url ? cachedArtwork : nil
+            artworkLock.unlock()
+            if let cached {
+                player.nowPlayingInfoController.set(keyValue: MediaItemProperty.artwork(cached))
+                return
+            }
+            // Another song's cover must not stay while this one loads (Android shows none either).
+            player.nowPlayingInfoController.set(keyValue: MediaItemProperty.artwork(nil))
+            currentImageTask = URLSession.shared.dataTask(with: url, completionHandler: { [weak player] (data, _, error) in
                 if let data = data, let image = UIImage(data: data), error == nil {
                     let artwork = MPMediaItemArtwork(boundsSize: image.size, requestHandler: { (size) -> UIImage in
                         return image
                     })
+                    artworkLock.lock()
+                    cachedArtworkURL = url
+                    cachedArtwork = artwork
+                    artworkLock.unlock()
                     player?.nowPlayingInfoController.set(keyValue: MediaItemProperty.artwork(artwork))
                 }
             })

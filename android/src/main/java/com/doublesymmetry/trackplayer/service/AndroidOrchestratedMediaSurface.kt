@@ -178,12 +178,12 @@ internal class AndroidOrchestratedMediaSurface(
     }
 
     /**
-     * Sends every part again on the next turn. For callers that changed the foreground state or
-     * the notification behind the surface's back (the service's empty-notification workaround).
+     * The next publish sends every part again. For callers that changed the foreground state or
+     * the notification behind the surface's back (the service's empty-notification workaround);
+     * they then publish a fresh snapshot (the last one's position may be old).
      */
-    fun republishAll(reason: String) {
+    fun forgetSent() {
         publishPlan.forget()
-        lastSnapshot?.let { publish(it, reason) }
     }
 
     private fun publishNow(snapshot: AndroidPlaybackSnapshot, reason: String) {
