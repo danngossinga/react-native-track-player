@@ -1,3 +1,7 @@
+// New-architecture TurboModule binding of RNTrackPlayer, kept by hand. Codegen calls the
+// selectors it builds from src/NativeTrackPlayerModule.ts (name:param2:...:resolve:reject:); each
+// method below forwards to the Swift @objc selector of RNTrackPlayer.swift. A spec change must be
+// mirrored here and in the Android fallback JNI binding: `yarn test:native-spec-arity` checks both.
 #ifdef RCT_NEW_ARCH_ENABLED
 
 #import <Foundation/Foundation.h>

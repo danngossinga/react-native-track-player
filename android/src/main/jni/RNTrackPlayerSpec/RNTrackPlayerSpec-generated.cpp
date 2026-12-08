@@ -1,3 +1,8 @@
+// Fallback JNI binding of the TrackPlayer TurboModule, kept BY HAND despite its name.
+// android/build.gradle copies it into build/generated when React Native codegen has not produced
+// one. Each method's JNI signature and argument count must follow src/NativeTrackPlayerModule.ts
+// and MusicModule.kt; a mismatch makes the call fail on the phone before any player code runs.
+// `yarn test:native-spec-arity` checks it against the spec.
 #include "RNTrackPlayerSpec.h"
 
 namespace facebook::react {
