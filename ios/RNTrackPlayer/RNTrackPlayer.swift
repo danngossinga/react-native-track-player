@@ -1777,7 +1777,13 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         if (rejectWhenNotInitialized(reject: reject)) { return }
         if (rejectWhenTrackIndexOutOfBounds(index: index, reject: reject)) { return }
 
-        let track: Track = playerTracks()[index]
+        // One read: the queue may change on the backend queue between two reads.
+        let tracks = playerTracks()
+        guard tracks.indices.contains(index) else {
+            reject("index_out_of_bounds", "The track index is out of bounds", nil)
+            return
+        }
+        let track = tracks[index]
         track.updateMetadata(dictionary: metadata)
 
         if ((useOrchestratedCrossfade && playbackOrchestrator.currentIndex == index) || (!useOrchestratedCrossfade && player.currentIndex == index)) {

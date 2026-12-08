@@ -247,6 +247,10 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
             try backend.replaceQueue([tracks[0], tracks[2]])
             try backend.add([tracks[1]], at: 1)
             XCTAssertEqual(ids(), ["ghost-a", "ghost-b", "ghost-c"])
+            // No active track yet (queue set, never played): nothing is upcoming.
+            XCTAssertEqual(orchestrator.currentIndex, -1)
+            backend.removeUpcomingTracks()
+            XCTAssertEqual(ids(), ["ghost-a", "ghost-b", "ghost-c"])
             XCTAssertThrowsError(try backend.add([tracks[0]], at: 4))
             XCTAssertThrowsError(try backend.add([tracks[0]], at: -1))
             try backend.move(from: 0, to: 9)
@@ -259,6 +263,11 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
             backend.removeUpcomingTracks()
             XCTAssertEqual(ids(), ["ghost-b", "ghost-c"])
             XCTAssertEqual(orchestrator.queueSnapshot.map(playbackBackendTrackID), ids())
+            // Stopped: the orchestrator drops its index but keeps the queue.
+            backend.stop()
+            XCTAssertEqual(orchestrator.currentIndex, -1)
+            backend.removeUpcomingTracks()
+            XCTAssertEqual(ids(), ["ghost-b", "ghost-c"])
 
             XCTAssertTrue(player.items.isEmpty, "The shared player must never hold the ping-pong queue")
             XCTAssertNil(player.currentItem, "The shared player must never load a ping-pong track")
