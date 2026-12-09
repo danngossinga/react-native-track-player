@@ -90,12 +90,18 @@ class MusicService : HeadlessJsTaskService() {
     private val outputWarmUpMaxHold = TimeoutSetting(DEFAULT_OUTPUT_WARM_UP_MAX_MS)
     /**
      * Silence on the output while a finger is on a song (time to first sound, step 5b;
-     * OutputWarmUp). Created at first use: an app that never warms never opens its track. It takes
-     * the audio focus only when the player handles it (`autoHandleInterruptions`), as playing does.
+     * OutputWarmUp). Created at first use (the state publications ask it too); its AudioTrack
+     * opens only on a press. It takes a transient audio focus only when the player handles it
+     * (`autoHandleInterruptions`), as playing does.
      */
-    private val outputWarmUp by lazy {
+    private val outputWarmUp: OutputWarmUp by lazy {
         OutputWarmUp(
-            AudioTrackSilentOutput(this) { orchestratorHandlesAudioFocus },
+            AudioTrackSilentOutput(
+                this,
+                takesFocus = { orchestratorHandlesAudioFocus },
+                // The player (or another app) took the focus: the warm-up gives way.
+                onFocusLost = { outputWarmUp.stop("focus_lost") }
+            ),
             OutputWarmUp.mainScheduler()
         )
     }
@@ -961,12 +967,13 @@ class MusicService : HeadlessJsTaskService() {
         }
     }
 
-    @MainThread
     /**
      * Time to first sound, step 5b: [warm] true while a finger is on a song (the app plays it on
      * release), false when the finger left without playing. Warming starts silence on the output
-     * ([OutputWarmUp]) unless the player already plays; it ends by itself when the player plays
-     * (see [emit]) or after `outputWarmUpMaxMs`. iOS: RNTrackPlayer.setOutputWarm.
+     * ([OutputWarmUp]) unless the player means to play ([outputWarmUpWanted]: its output runs or is
+     * about to, and the warm-up's focus would pause it); it ends by itself when the player plays
+     * (see [emit]), when the player takes the focus, or after `outputWarmUpMaxMs`. iOS:
+     * RNTrackPlayer.setOutputWarm.
      */
     @MainThread
     suspend fun setOutputWarm(warm: Boolean) {
@@ -974,10 +981,18 @@ class MusicService : HeadlessJsTaskService() {
             outputWarmUp.stop()
             return
         }
-        val playing = runCatching { getPlaybackBackendReadSnapshot().playbackState }.getOrNull() == AudioPlayerState.PLAYING
-        if (!playing) outputWarmUp.start(outputWarmUpMaxHold.milliseconds)
+        if (!playerAllowsOutputWarmUp()) return
+        if (!outputWarmUp.start(outputWarmUpMaxHold.milliseconds)) return
+        // A play may have come while the warm-up started: it gives way at once.
+        if (!playerAllowsOutputWarmUp()) outputWarmUp.stop("player_play_intent")
     }
 
+    private suspend fun playerAllowsOutputWarmUp(): Boolean {
+        val snapshot = runCatching { getPlaybackBackendReadSnapshot() }.getOrNull() ?: return false
+        return outputWarmUpWanted(snapshot.playWhenReady, snapshot.playbackState == AudioPlayerState.PLAYING)
+    }
+
+    @MainThread
     suspend fun setPlayWhenReady(value: Boolean) {
         withActivePlaybackBackend { backend ->
             if (value) backend.play() else backend.pause()

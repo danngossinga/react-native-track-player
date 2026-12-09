@@ -20,11 +20,14 @@ import android.os.Looper
 //
 // Choices a reader could not guess:
 // - A silent AudioTrack fed by its own thread: nothing to load, it starts at once.
-// - It takes the audio focus as playing would (only when the app lets the player handle it,
-//   `autoHandleInterruptions`), so another app's audio may pause on press-in, as on iOS, where
-//   the warm-up activates the audio session (app owner, 2026-12-09: warm even when another app
-//   plays). The player takes its own focus when it plays; this one is given back when the
-//   warm-up ends.
+// - It takes a TRANSIENT audio focus (only when the app lets the player handle it,
+//   `autoHandleInterruptions`), so another app's audio pauses on press-in, as on iOS, where the
+//   warm-up activates the audio session (app owner, 2026-12-09: warm even when another app
+//   plays), and resumes when the finger leaves without playing (the focus is given back).
+//   Transient, not permanent: an app that loses a permanent focus stops for good, ours included.
+// - It never runs while the app's player means to play (play intent or playing,
+//   [outputWarmUpWanted]): its focus would pause the player. When the player takes the focus
+//   (it plays), the warm-up hears the loss and ends.
 // - It ends on stop() (the finger left without playing), when the player itself plays (its own
 //   AudioTrack now runs; MusicService.emit), or after the app's maximum hold
 //   (`outputWarmUpMaxMs`), so a forgotten warm-up never keeps the output on.
@@ -39,6 +42,12 @@ internal const val OUTPUT_WARM_UP_MAX_KEY = "outputWarmUpMaxMs"
  * Longer than a long press; short enough not to keep the output on for nothing. Same as iOS.
  */
 internal const val DEFAULT_OUTPUT_WARM_UP_MAX_MS = 10_000L
+
+/**
+ * Whether a press may warm the output: not while the player means to play ([playWhenReady]) or
+ * plays, since its output already runs or is about to. Same rule as iOS (outputWarmUpWanted).
+ */
+internal fun outputWarmUpWanted(playWhenReady: Boolean, playing: Boolean): Boolean = !playWhenReady && !playing
 
 /** What keeps the output running; the real one is [AudioTrackSilentOutput], tests use a fake. */
 internal interface SilentOutput {
@@ -106,11 +115,13 @@ internal class OutputWarmUp(
 
 /**
  * Plays silence on a stream AudioTrack with the player's usage (media, music), fed by its own
- * thread, and holds the audio focus meanwhile when [takesFocus] says so.
+ * thread, and holds a transient audio focus meanwhile when [takesFocus] says so; [onFocusLost]
+ * runs (main thread) when another player, ours included, takes it.
  */
 internal class AudioTrackSilentOutput(
     context: Context,
-    private val takesFocus: () -> Boolean
+    private val takesFocus: () -> Boolean,
+    private val onFocusLost: () -> Unit
 ) : SilentOutput {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val attributes = AudioAttributes.Builder()
@@ -119,7 +130,6 @@ internal class AudioTrackSilentOutput(
         .build()
     private var track: AudioTrack? = null
     private var feeder: Thread? = null
-    private var focus: Any? = null
 
     // The pre-API-23 AudioTrack constructor for old phones.
     @Suppress("DEPRECATION")
@@ -160,11 +170,17 @@ internal class AudioTrackSilentOutput(
             return false
         }
         track = created
-        // A thread of its own: a blocking write of silence, until stop() interrupts it.
+        // A thread of its own: a blocking write of silence, until stop() interrupts it. stop()
+        // may release the track while a write is under way: that write's error ends the thread
+        // quietly (an uncaught one would end the app).
         feeder = Thread({
             val silence = ByteArray(size)
-            while (!Thread.currentThread().isInterrupted) {
-                if (created.write(silence, 0, silence.size) < 0) break
+            try {
+                while (!Thread.currentThread().isInterrupted) {
+                    if (created.write(silence, 0, silence.size) < 0) break
+                }
+            } catch (_: IllegalStateException) {
+                // Released by stop().
             }
         }, "rntp-output-warm-up").apply {
             isDaemon = true
@@ -186,34 +202,42 @@ internal class AudioTrackSilentOutput(
         abandonFocus()
     }
 
-    private fun requestFocus() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(attributes)
-                .setOnAudioFocusChangeListener { }
-                .build()
-            audioManager.requestAudioFocus(request)
-            focus = request
-        } else {
-            val listener = AudioManager.OnAudioFocusChangeListener { }
-            @Suppress("DEPRECATION") // -- the request API before Android 8
-            audioManager.requestAudioFocus(listener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
-            focus = listener
-        }
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (change < 0) onFocusLost()
     }
 
-    private fun abandonFocus() {
-        when (val held = focus) {
-            null -> return
-            is AudioFocusRequest -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                audioManager.abandonAudioFocusRequest(held)
-            }
-            is AudioManager.OnAudioFocusChangeListener -> {
-                @Suppress("DEPRECATION") // -- the abandon API before Android 8
-                audioManager.abandonAudioFocus(held)
-            }
+    // The request object (Android 8+) is kept apart from the listener: AudioFocusRequest does not
+    // exist before API 26, so it is never type-tested there.
+    private var focusRequest: Any? = null
+    private var holdsFocus = false
+
+    // The request API before Android 8.
+    @Suppress("DEPRECATION")
+    private fun requestFocus() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(attributes)
+                .setOnAudioFocusChangeListener(focusListener)
+                .build()
+            audioManager.requestAudioFocus(request)
+            focusRequest = request
+        } else {
+            audioManager.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
         }
-        focus = null
+        holdsFocus = true
+    }
+
+    // The abandon API before Android 8.
+    @Suppress("DEPRECATION")
+    private fun abandonFocus() {
+        if (!holdsFocus) return
+        holdsFocus = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            (focusRequest as? AudioFocusRequest)?.let { audioManager.abandonAudioFocusRequest(it) }
+            focusRequest = null
+        } else {
+            audioManager.abandonAudioFocus(focusListener)
+        }
     }
 
     private companion object {

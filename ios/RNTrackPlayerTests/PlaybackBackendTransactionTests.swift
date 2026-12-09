@@ -1814,12 +1814,37 @@ final class OutputWarmUpTests: XCTestCase {
         var starts = 0
         var stops = 0
         var refuses = false
+        var isRunning = false
         func start() -> Bool {
             if refuses { return false }
             starts += 1
+            isRunning = true
             return true
         }
-        func stop() { stops += 1 }
+        func stop() {
+            stops += 1
+            isRunning = false
+        }
+    }
+
+    func testAPressWarmsOnlyWhenThePlayerNeitherMeansToPlayNorPlays() {
+        XCTAssertTrue(outputWarmUpWanted(playWhenReady: false, playing: false))
+        XCTAssertFalse(outputWarmUpWanted(playWhenReady: true, playing: false), "loading or buffering to play")
+        XCTAssertFalse(outputWarmUpWanted(playWhenReady: false, playing: true))
+        XCTAssertFalse(outputWarmUpWanted(playWhenReady: true, playing: true))
+    }
+
+    func testAnOutputTheSystemStoppedEndsItAndANewPressStartsItAgain() {
+        let output = FakeOutput()
+        let warmUp = IOSOutputWarmUp(output: output)
+        warmUp.start(maxHoldMs: 60_000)
+        // An interruption stopped the engine.
+        output.isRunning = false
+        XCTAssertFalse(warmUp.isOn)
+        XCTAssertEqual(output.stops, 1)
+        XCTAssertTrue(warmUp.start(maxHoldMs: 60_000))
+        XCTAssertEqual(output.starts, 2)
+        warmUp.stop()
     }
 
     func testStartsOnceAndStopsOnce() {

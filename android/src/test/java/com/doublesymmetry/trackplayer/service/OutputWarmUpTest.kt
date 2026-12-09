@@ -33,6 +33,14 @@ class OutputWarmUpTest {
     }
 
     @Test
+    fun aPressWarmsOnlyWhenThePlayerNeitherMeansToPlayNorPlays() {
+        assertTrue(outputWarmUpWanted(playWhenReady = false, playing = false))
+        assertFalse("loading or buffering to play", outputWarmUpWanted(playWhenReady = true, playing = false))
+        assertFalse(outputWarmUpWanted(playWhenReady = false, playing = true))
+        assertFalse(outputWarmUpWanted(playWhenReady = true, playing = true))
+    }
+
+    @Test
     fun startsOnceAndStopsOnce() {
         val output = FakeOutput()
         val warmUp = OutputWarmUp(output, ManualScheduler().scheduler)

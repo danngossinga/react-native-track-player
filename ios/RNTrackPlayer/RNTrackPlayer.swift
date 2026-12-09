@@ -63,13 +63,10 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     /// The longest the output stays warm when nobody stops it (`outputWarmUpMaxMs`).
     private let outputWarmUpMaxHold = TimeoutSetting(optionKey: "outputWarmUpMaxMs", defaultMs: outputWarmUpMaxDefaultMs)
     /// Silence on the output while a finger is on a song (time to first sound, step 5b;
-    /// IOSOutputWarmUp). Created at first use: an app that never warms never builds its engine.
-    private lazy var outputWarmUp: IOSOutputWarmUp = {
+    /// IOSOutputWarmUp). Its engine is built at the first press only.
+    private let outputWarmUp: IOSOutputWarmUp = {
         let log: (String) -> Void = { IOSPlaybackLog.log($0) }
-        let warmUp = IOSOutputWarmUp(output: IOSSilentEngineOutput(log: log), log: log)
-        // The maximum hold ended it: the session settles as it would without a warm-up.
-        warmUp.onExpired = { [weak self] in self?.configureAudioSession() }
-        return warmUp
+        return IOSOutputWarmUp(output: IOSSilentEngineOutput(log: log), log: log)
     }()
     /// How much audio the crossfade engines wait for before starting a track (`playBuffer`, setup only).
     private let playBuffer = PlayBufferSetting()
@@ -598,6 +595,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
               committed === player else { return }
         let backend = playbackBackendFacade?.currentBackend as? IOSPlaybackBackendRouting
         stopOrchestratedProgressUpdates()
+        if backend?.playbackState == .playing { endOutputWarmUpIfPlaying() }
         emit(
             event: EventType.PlaybackState,
             body: getPlaybackStateBodyKeyValues(
@@ -665,6 +663,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     private func publishCanonicalPingPongState(_ committed: IOSPlaybackOrchestrator) {
         guard playbackBackendAuthority.isAuthoritative(.pingPong, identity: committed),
               committed === playbackOrchestrator else { return }
+        if committed.playbackState == .playing { endOutputWarmUpIfPlaying() }
         emit(
             event: EventType.PlaybackState,
             body: getPlaybackStateBodyKeyValues(state: committed.playbackState)
@@ -872,21 +871,21 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
 
         configureAudioSession()
 
+        // Output warm-up (step 5b): when its maximum hold ends it, the session settles as it
+        // would without a warm-up.
+        outputWarmUp.onExpired = { [weak self] in self?.configureAudioSession() }
+
         hasInitialized = true
         resolve(NSNull())
     }
 
 
     private func configureAudioSession() {
-        // Output warm-up (step 5b): the session stays active for it while it runs; it ends once
-        // the player itself plays, whose output now runs. Every state publication lands here.
+        // Output warm-up (step 5b): the session stays active for it while it runs (it ends once
+        // the player plays: endOutputWarmUpIfPlaying).
         if outputWarmUp.isOn {
-            if (playbackBackendFacade?.currentBackend as? IOSPlaybackBackendRouting)?.playbackState == .playing {
-                outputWarmUp.stop(reason: "player_playing")
-            } else {
-                activateAudioSessionForPlayback()
-                return
-            }
+            activateAudioSessionForPlayback()
+            return
         }
         if useOrchestratedCrossfade {
             if playbackOrchestrator.currentIndex < 0 {
@@ -1016,7 +1015,8 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     }
 
     /// Takes the valid timeouts (`prepareTimeoutMs`, `playStartTimeoutMs`, `standardReadyTimeoutMs`,
-    /// `standardSeekTimeoutMs`) from setup or update options; any other value is ignored.
+    /// `standardSeekTimeoutMs`, `outputWarmUpMaxMs`) from setup or update options; any other value
+    /// is ignored.
     private func applyTimeouts(_ options: [String: Any]) {
         for setting in [prepareTimeout, playStartTimeout, standardReadyTimeout, standardSeekTimeout, outputWarmUpMaxHold] {
             switch setting.apply(options) {
@@ -1461,11 +1461,18 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         DispatchQueue.main.async { [weak self] in
             guard let self else { return resolve(NSNull()) }
             if warm {
-                let playing = (self.playbackBackendFacade?.currentBackend as? IOSPlaybackBackendRouting)?.playbackState == .playing
-                if !playing {
+                let backend = self.playbackBackendFacade?.currentBackend as? IOSPlaybackBackendRouting
+                let wanted = outputWarmUpWanted(
+                    playWhenReady: backend?.publicPlayWhenReady ?? false,
+                    playing: backend?.playbackState == .playing
+                )
+                if wanted {
                     // Active first: the engine's output is the session's.
                     self.activateAudioSessionForPlayback()
-                    self.outputWarmUp.start(maxHoldMs: self.outputWarmUpMaxHold.milliseconds)
+                    if !self.outputWarmUp.start(maxHoldMs: self.outputWarmUpMaxHold.milliseconds) {
+                        // Nothing runs: the session settles as it would without a warm-up.
+                        self.configureAudioSession()
+                    }
                 }
             } else if self.outputWarmUp.isOn {
                 self.outputWarmUp.stop()
@@ -1877,10 +1884,18 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         return body
     }
 
+    /// Output warm-up (step 5b): the player plays, so its own output runs; the silence ends.
+    /// Called from both backends' state changes (standard and ping-pong), as Android ends it in
+    /// MusicService.emit for either backend.
+    private func endOutputWarmUpIfPlaying() {
+        outputWarmUp.stop(reason: "player_playing")
+    }
+
     // MARK: - QueuedAudioPlayer Event Handlers
 
     func handleAudioPlayerStateChange(source: QueuedAudioPlayer, state: AVPlayerWrapperState) {
         guard playbackBackendAuthority.isAuthoritative(.standard, identity: source) else { return }
+        if state == .playing { endOutputWarmUpIfPlaying() }
         emit(
             event: EventType.PlaybackState,
             body: getPlaybackStateBodyKeyValues(
@@ -2045,6 +2060,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     func playbackOrchestrator(_ orchestrator: IOSPlaybackOrchestrator, didChangeState state: State) {
         guard playbackBackendAuthority.isAuthoritative(.pingPong, identity: orchestrator),
               orchestrator === playbackOrchestrator else { return }
+        if state == .playing { endOutputWarmUpIfPlaying() }
         emit(event: EventType.PlaybackState, body: getPlaybackStateBodyKeyValues(state: state))
         configureAudioSession()
         publishPingPongPlayWhenReadyIfChanged(orchestrator)

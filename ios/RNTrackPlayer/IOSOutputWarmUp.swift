@@ -16,9 +16,15 @@
 // - It starts even when another app plays (app owner, 2026-12-09): the session is activated as
 //   for playback, so a touch that turns into a scroll may pause the other app's audio, as on
 //   Android, where the warm-up takes the audio focus.
+// - It never runs while the app's player means to play (play intent or playing,
+//   outputWarmUpWanted): its output already runs or is about to. Same rule as Android, where the
+//   warm-up's focus would pause the player.
 // - It ends on stop() (the finger left without playing), when the player itself plays (its own
-//   output now runs; RNTrackPlayer.configureAudioSession), or after the app's maximum hold
-//   (`outputWarmUpMaxMs`), so a forgotten warm-up never keeps the output on.
+//   output now runs; RNTrackPlayer.endOutputWarmUpIfPlaying, from both backends' state
+//   publications), or after the app's maximum hold (`outputWarmUpMaxMs`), so a forgotten warm-up
+//   never keeps the output on. An engine the system stopped (interruption, route change) counts
+//   as ended at the next look.
+// - The engine is built at the first press: an app that never warms never builds it.
 // - Locked: the module's queue starts and stops it, the main queue ends it on expiry, and the
 //   state publishers ask whether it runs.
 // - It logs through a closure (RNTrackPlayer passes IOSPlaybackLog), so the file builds alone in
@@ -32,27 +38,44 @@ import Foundation
 /// on for nothing.
 let outputWarmUpMaxDefaultMs = 10_000
 
+/// Whether a press may warm the output: not while the player means to play (`playWhenReady`) or
+/// plays, since its output already runs or is about to. Same rule as Android (outputWarmUpWanted).
+func outputWarmUpWanted(playWhenReady: Bool, playing: Bool) -> Bool {
+    !playWhenReady && !playing
+}
+
 /// What keeps the output running. The real one plays silence through an AVAudioEngine; tests use
 /// a fake.
 protocol IOSSilentOutput: AnyObject {
     /// Starts playing silence; false when the output could not start (the warm-up is then off).
     func start() -> Bool
     func stop()
+    /// False once the output stopped on its own (the system stopped the engine).
+    var isRunning: Bool { get }
 }
 
 /// Plays a looping second of silence through the engine's main mixer.
 final class IOSSilentEngineOutput: IOSSilentOutput {
-    private let engine = AVAudioEngine()
-    private let node = AVAudioPlayerNode()
+    // Built at the first start (the warm-up's lock guards every call).
+    private var built: (engine: AVAudioEngine, node: AVAudioPlayerNode)?
     private var silence: AVAudioPCMBuffer?
     private let log: (String) -> Void
 
     init(log: @escaping (String) -> Void = { _ in }) {
         self.log = log
-        engine.attach(node)
+    }
+
+    var isRunning: Bool {
+        built?.engine.isRunning ?? false
     }
 
     func start() -> Bool {
+        let (engine, node) = built ?? {
+            let parts = (engine: AVAudioEngine(), node: AVAudioPlayerNode())
+            parts.engine.attach(parts.node)
+            built = parts
+            return parts
+        }()
         let format = engine.mainMixerNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             log("output_warm_up no_output_format")
@@ -88,8 +111,8 @@ final class IOSSilentEngineOutput: IOSSilentOutput {
     }
 
     func stop() {
-        node.stop()
-        engine.stop()
+        built?.node.stop()
+        built?.engine.stop()
     }
 }
 
@@ -111,9 +134,13 @@ final class IOSOutputWarmUp {
         self.log = log
     }
 
+    /// Whether it runs. An output the system stopped meanwhile ends it here.
     var isOn: Bool {
         lock.lock()
         defer { lock.unlock() }
+        if on && !output.isRunning {
+            endLocked(reason: "output_stopped")
+        }
         return on
     }
 
@@ -123,6 +150,9 @@ final class IOSOutputWarmUp {
     func start(maxHoldMs: Int) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        if on && !output.isRunning {
+            endLocked(reason: "output_stopped")
+        }
         if !on {
             guard output.start() else { return false }
             on = true
@@ -147,6 +177,11 @@ final class IOSOutputWarmUp {
     private func end(reason: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        return endLocked(reason: reason)
+    }
+
+    @discardableResult
+    private func endLocked(reason: String) -> Bool {
         expiry?.cancel()
         expiry = nil
         guard on else { return false }
