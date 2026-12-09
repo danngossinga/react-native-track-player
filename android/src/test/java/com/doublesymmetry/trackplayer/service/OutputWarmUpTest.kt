@@ -95,7 +95,7 @@ class OutputWarmUpTest {
         val output = FakeOutput()
         val clock = ManualScheduler()
         var expired = 0
-        val warmUp = OutputWarmUp(output, clock.scheduler) { expired += 1 }
+        val warmUp = OutputWarmUp(output, clock.scheduler, onExpired = { expired += 1 })
         warmUp.start(20)
         assertEquals(20L, clock.pending?.first)
         clock.fire()
@@ -109,7 +109,7 @@ class OutputWarmUpTest {
         val output = FakeOutput()
         val clock = ManualScheduler()
         var expired = 0
-        val warmUp = OutputWarmUp(output, clock.scheduler) { expired += 1 }
+        val warmUp = OutputWarmUp(output, clock.scheduler, onExpired = { expired += 1 })
         warmUp.start(50)
         warmUp.stop()
         assertEquals(null, clock.pending)
@@ -143,10 +143,12 @@ class OutputWarmUpTest {
         assertEquals(1, output.starts)
         assertTrue(warmUp.isOn)
         warmUp.release()
-        assertFalse("released at once", warmUp.isHeld)
+        // Still running until the warm-up's thread stops it (same contract as iOS).
+        assertTrue(warmUp.isHeld)
         thread.drain()
         assertEquals(1, output.stops)
         assertFalse(warmUp.isOn)
+        assertFalse(warmUp.isHeld)
         assertFalse("focus given back", output.holdsFocus)
     }
 
