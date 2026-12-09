@@ -873,7 +873,10 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
 
         // Output warm-up (step 5b): when its maximum hold ends it, the session settles as it
         // would without a warm-up.
-        outputWarmUp.onExpired = { [weak self] in self?.configureAudioSession() }
+        // It runs on the warm-up's own queue; the session is settled on main, like everywhere.
+        outputWarmUp.onExpired = { [weak self] in
+            DispatchQueue.main.async { self?.configureAudioSession() }
+        }
 
         hasInitialized = true
         resolve(NSNull())
@@ -882,8 +885,8 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
 
     private func configureAudioSession() {
         // Output warm-up (step 5b): the session stays active for it while it runs (it ends once
-        // the player plays: endOutputWarmUpIfPlaying).
-        if outputWarmUp.isOn {
+        // the player plays: endOutputWarmUpIfPlaying). Held already while its start is queued.
+        if outputWarmUp.isHeld {
             activateAudioSessionForPlayback()
             return
         }
@@ -1469,18 +1472,22 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
                     settling: state == .loading || state == .buffering || state == .ready
                 )
                 if wanted {
-                    // Active first: the engine's output is the session's.
-                    self.activateAudioSessionForPlayback()
-                    if !self.outputWarmUp.start(maxHoldMs: self.outputWarmUpMaxHold.milliseconds) {
+                    // Off the main queue (IOSOutputWarmUp): the session activation and the engine
+                    // start would delay the play command that follows a short tap. Active first:
+                    // the engine's output is the session's.
+                    self.outputWarmUp.request(
+                        maxHoldMs: self.outputWarmUpMaxHold.milliseconds,
+                        beforeStart: { [weak self] in self?.activateAudioSessionForPlayback() },
                         // Nothing runs: the session settles as it would without a warm-up.
-                        self.configureAudioSession()
-                    }
+                        onFailed: { [weak self] in DispatchQueue.main.async { self?.configureAudioSession() } }
+                    )
                 }
             } else {
                 // Always, even when the warm-up already ended by itself: the session settles as
                 // it would without a warm-up (configureAudioSession keeps it as the player needs).
-                self.outputWarmUp.stop()
-                self.configureAudioSession()
+                self.outputWarmUp.release { [weak self] in
+                    DispatchQueue.main.async { self?.configureAudioSession() }
+                }
             }
             resolve(NSNull())
         }
@@ -1891,7 +1898,8 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     /// Called from both backends' state changes (standard and ping-pong), as Android ends it in
     /// MusicService.emit for either backend.
     private func endOutputWarmUpIfPlaying() {
-        outputWarmUp.stop(reason: "player_playing")
+        // Queued after any start still pending, so a start never outlives the player's first play.
+        outputWarmUp.release(reason: "player_playing")
     }
 
     // MARK: - QueuedAudioPlayer Event Handlers

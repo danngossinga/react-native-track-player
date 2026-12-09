@@ -1843,8 +1843,10 @@ final class OutputWarmUpTests: XCTestCase {
         // An interruption stopped the engine.
         output.isRunning = false
         XCTAssertFalse(warmUp.isOn)
-        XCTAssertEqual(output.stops, 1)
+        XCTAssertFalse(warmUp.isHeld)
+        // The next start cleans the stopped one up, then starts again.
         XCTAssertTrue(warmUp.start(maxHoldMs: 60_000))
+        XCTAssertEqual(output.stops, 1)
         XCTAssertEqual(output.starts, 2)
         warmUp.stop()
     }
@@ -1909,6 +1911,64 @@ final class OutputWarmUpTests: XCTestCase {
         wait(for: [settled], timeout: 5)
         XCTAssertTrue(warmUp.isOn)
         warmUp.stop()
+    }
+
+    func testARequestReturnsAtOnceAndStartsOnTheWorkQueue() {
+        let output = FakeOutput()
+        let work = DispatchQueue(label: "output-warm-up-work")
+        work.suspend()
+        let warmUp = IOSOutputWarmUp(output: output, workQueue: work)
+        var sessionActivated = false
+        warmUp.request(maxHoldMs: 60_000, beforeStart: { sessionActivated = true })
+        // Nothing ran on the caller's thread, but the session is already held for it.
+        XCTAssertEqual(output.starts, 0)
+        XCTAssertTrue(warmUp.isHeld)
+        work.resume()
+        work.sync {}
+        XCTAssertTrue(sessionActivated)
+        XCTAssertEqual(output.starts, 1)
+        XCTAssertTrue(warmUp.isOn)
+        let released = expectation(description: "released")
+        warmUp.release { released.fulfill() }
+        wait(for: [released], timeout: 5)
+        XCTAssertEqual(output.stops, 1)
+        XCTAssertFalse(warmUp.isHeld)
+    }
+
+    func testAReleaseBeforeTheQueuedStartMeansItNeverStarts() {
+        let output = FakeOutput()
+        let work = DispatchQueue(label: "output-warm-up-work")
+        work.suspend()
+        let warmUp = IOSOutputWarmUp(output: output, workQueue: work)
+        var sessionActivated = false
+        warmUp.request(maxHoldMs: 60_000, beforeStart: { sessionActivated = true })
+        warmUp.release(reason: "player_playing")
+        XCTAssertFalse(warmUp.isHeld, "released at once for the module's session")
+        work.resume()
+        work.sync {}
+        XCTAssertFalse(sessionActivated)
+        XCTAssertEqual(output.starts, 0)
+    }
+
+    func testAFailedQueuedStartLetsTheSessionGoAndTellsTheModule() {
+        let output = FakeOutput()
+        output.refuses = true
+        let warmUp = IOSOutputWarmUp(output: output, workQueue: DispatchQueue(label: "output-warm-up-work"))
+        let failed = expectation(description: "failed")
+        warmUp.request(maxHoldMs: 60_000, onFailed: { failed.fulfill() })
+        wait(for: [failed], timeout: 5)
+        XCTAssertFalse(warmUp.isHeld)
+    }
+
+    func testTheMaximumHoldOfARequestLetsTheSessionGo() {
+        let output = FakeOutput()
+        let warmUp = IOSOutputWarmUp(output: output, workQueue: DispatchQueue(label: "output-warm-up-work"))
+        let expired = expectation(description: "expired")
+        warmUp.onExpired = { expired.fulfill() }
+        warmUp.request(maxHoldMs: 20)
+        wait(for: [expired], timeout: 5)
+        XCTAssertFalse(warmUp.isHeld)
+        XCTAssertEqual(output.stops, 1)
     }
 
     func testItsOptionKeepsTheDefaultUntilTheAppGivesAValidValue() {

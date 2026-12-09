@@ -8,7 +8,6 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Build
 import android.os.Handler
-import android.os.Looper
 
 // Time to first sound, step 5b: keeps the audio output running with silence while the fan's
 // finger is on a song, so the player's first sound does not wait for the output to start.
@@ -33,8 +32,10 @@ import android.os.Looper
 // - It ends on stop() (the finger left without playing), when the player itself plays (its own
 //   AudioTrack now runs; MusicService.emit), or after the app's maximum hold
 //   (`outputWarmUpMaxMs`), so a forgotten warm-up never keeps the output on.
-// - Main thread only, like the rest of MusicService. Logs go through androidXfadeLog (safe in
-//   the JVM tests, where android.util.Log is not available).
+// - Off the main thread: its own thread (MusicService's HandlerThread) starts and stops it and
+//   ends it on expiry; opening the track and taking the focus on main delayed the play command
+//   (iOS bench e2a). A lock guards only its flags. Logs go through androidXfadeLog (safe in the
+//   JVM tests, where android.util.Log is not available).
 
 /** The `outputWarmUpMaxMs` option. */
 internal const val OUTPUT_WARM_UP_MAX_KEY = "outputWarmUpMaxMs"
@@ -65,57 +66,125 @@ internal interface SilentOutput {
 /** Runs [action] after [delayMs]; the returned function cancels it. */
 internal typealias WarmUpScheduler = (delayMs: Long, action: () -> Unit) -> () -> Unit
 
-/** Off, or on until [stop], the player's own start, or the maximum hold. */
+/** Runs an action later, in order, on the warm-up's own thread. */
+internal typealias WarmUpExecutor = (action: () -> Unit) -> Unit
+
+/**
+ * Off, or on until [stop], the player's own start, or the maximum hold.
+ *
+ * MusicService asks with [request] and [release]: both return at once and the work (focus, track
+ * start or stop) runs in order through [execute], on the warm-up's own thread. Opening an
+ * AudioTrack and taking the focus take tens of milliseconds; on the main thread they would delay
+ * the play command that follows a short tap (iOS bench e2a, 2026-12-09: about 73 ms; same design
+ * on both platforms). [start] and [stop] are the synchronous steps that thread runs (tests call
+ * them directly). [schedule] must run its actions on that same thread.
+ */
 internal class OutputWarmUp(
     private val output: SilentOutput,
     private val schedule: WarmUpScheduler,
-    /** Called when the maximum hold ended the warm-up. */
-    private val onExpired: () -> Unit = {}
+    /** Called on the warm-up's thread when the maximum hold ended the warm-up. */
+    private val onExpired: () -> Unit = {},
+    private val execute: WarmUpExecutor = { it() }
 ) {
-    var isOn = false
-        private set
+    // Guards the flags only, never the output's slow calls, so a read from the main thread never
+    // waits for a track start.
+    private val lock = Any()
+    private var on = false
+    /** The latest ask was [request] (not [release]); [generation] numbers the asks. */
+    private var requested = false
+    private var generation = 0
     private var cancelExpiry: (() -> Unit)? = null
 
-    /** Starts the silent output, or keeps it on, for at most [maxHoldMs] from now. */
-    fun start(maxHoldMs: Long): Boolean {
+    /** Whether the silence runs now. */
+    val isOn: Boolean
+        get() = synchronized(lock) { on }
+
+    /** Whether it is asked for (its start may still be queued) or running. */
+    val isHeld: Boolean
+        get() = synchronized(lock) { requested || on }
+
+    /** Asks for the warm-up for at most [maxHoldMs], without waiting; skipped if [release] comes first. */
+    fun request(maxHoldMs: Long) {
+        val mine = synchronized(lock) {
+            requested = true
+            generation += 1
+            generation
+        }
+        execute {
+            val latest = synchronized(lock) { requested && generation == mine }
+            if (latest && !start(maxHoldMs, mine)) dropRequest(mine)
+        }
+    }
+
+    /** Ends the warm-up without waiting: on the warm-up's thread, after any queued start. */
+    fun release(reason: String = "stopped") {
+        synchronized(lock) {
+            requested = false
+            generation += 1
+        }
+        execute { stop(reason) }
+    }
+
+    /** Starts the silent output, or keeps it on, for at most [maxHoldMs] from now. Synchronous. */
+    fun start(maxHoldMs: Long): Boolean = start(maxHoldMs, synchronized(lock) { generation })
+
+    private fun start(maxHoldMs: Long, armedBy: Int): Boolean {
         if (!isOn) {
             if (!output.start()) return false
-            isOn = true
+            synchronized(lock) { on = true }
             androidXfadeLog("output_warm_up started")
         }
-        cancelExpiry?.invoke()
-        cancelExpiry = schedule(maxHoldMs) {
-            cancelExpiry = null
-            if (end("expired")) onExpired()
+        val previous = synchronized(lock) { cancelExpiry.also { cancelExpiry = null } }
+        previous?.invoke()
+        val cancel = schedule(maxHoldMs) {
+            synchronized(lock) { cancelExpiry = null }
+            if (end("expired")) {
+                dropRequest(armedBy)
+                onExpired()
+            }
         }
+        synchronized(lock) { cancelExpiry = cancel }
         return true
     }
 
-    /** Ends the warm-up; nothing when it is off. */
+    /** Ends the warm-up; nothing when it is off. Synchronous. */
     fun stop(reason: String = "stopped") {
         end(reason)
     }
 
+    /** True when this call ended it. The output stops outside the lock. */
     private fun end(reason: String): Boolean {
-        cancelExpiry?.invoke()
-        cancelExpiry = null
-        if (!isOn) return false
-        isOn = false
+        val cancel: (() -> Unit)?
+        synchronized(lock) {
+            cancel = cancelExpiry
+            cancelExpiry = null
+            if (!on) {
+                cancel?.invoke()
+                return false
+            }
+            on = false
+        }
+        cancel?.invoke()
         output.stop()
         androidXfadeLog("output_warm_up ended reason=$reason")
         return true
     }
 
+    /** The ask numbered [mine] is over (its start failed or its hold expired), unless a newer one came. */
+    private fun dropRequest(mine: Int) {
+        synchronized(lock) { if (generation == mine) requested = false }
+    }
+
     companion object {
-        /** The scheduler on the main thread's looper. */
-        fun mainScheduler(): WarmUpScheduler {
-            val handler = Handler(Looper.getMainLooper())
-            return { delayMs, action ->
-                val runnable = Runnable(action)
-                handler.postDelayed(runnable, delayMs)
-                ({ handler.removeCallbacks(runnable) })
-            }
+        /** The scheduler on [handler]'s looper. */
+        fun handlerScheduler(handler: Handler): WarmUpScheduler = { delayMs, action ->
+            val runnable = Runnable(action)
+            handler.postDelayed(runnable, delayMs)
+            ({ handler.removeCallbacks(runnable) })
         }
+
+        /** The executor on [handler]'s looper. */
+        fun handlerExecutor(handler: Handler): WarmUpExecutor = { action -> handler.post(action) }
     }
 }
 
@@ -127,6 +196,10 @@ internal class OutputWarmUp(
  */
 internal class AudioTrackSilentOutput(
     context: Context,
+    /** The warm-up's thread: every call comes from it, and focus changes are handed to it. */
+    private val handler: Handler,
+    /** Held while checking [takesFocus] and requesting the focus (see MusicService). */
+    private val focusLock: Any,
     private val takesFocus: () -> Boolean,
     private val onFocusLost: () -> Unit
 ) : SilentOutput {
@@ -168,7 +241,7 @@ internal class AudioTrackSilentOutput(
             created.release()
             return false
         }
-        if (takesFocus()) requestFocus()
+        synchronized(focusLock) { if (takesFocus()) requestFocus() }
         try {
             created.play()
         } catch (error: IllegalStateException) {
@@ -212,10 +285,14 @@ internal class AudioTrackSilentOutput(
     // On any loss, only the focus is given back: the silence keeps the output warm until the
     // warm-up ends (the player plays, the finger leaves, or the maximum hold). Holding a focus we
     // lost would make the system think we still want it back.
+    // The system calls it on the main thread (before Android 8) or on the given handler: either
+    // way the work goes to the warm-up's thread, which owns the focus fields.
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         if (change < 0) {
-            abandonFocus()
-            onFocusLost()
+            handler.post {
+                abandonFocus()
+                onFocusLost()
+            }
         }
     }
 
@@ -230,7 +307,7 @@ internal class AudioTrackSilentOutput(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                 .setAudioAttributes(attributes)
-                .setOnAudioFocusChangeListener(focusListener)
+                .setOnAudioFocusChangeListener(focusListener, handler)
                 .build()
             audioManager.requestAudioFocus(request)
             focusRequest = request

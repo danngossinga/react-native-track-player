@@ -6,7 +6,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 // Output warm-up (time to first sound, step 5b): silence on the output while a finger is on a
-// song, on until stop(), the player's own start (MusicService stops it), or the maximum hold.
+// song, on until stop(), the player's own start (MusicService stops it), or the maximum hold;
+// request() and release() queue that work on the warm-up's own thread.
 // iOS: OutputWarmUpTests (same cases).
 class OutputWarmUpTest {
     private class FakeOutput : SilentOutput {
@@ -30,6 +31,13 @@ class OutputWarmUpTest {
             ({ if (pending === entry) pending = null })
         }
         fun fire() { pending?.also { pending = null }?.second?.invoke() }
+    }
+
+    /** The warm-up's thread, run by hand: queued actions run in order on [drain]. */
+    private class ManualExecutor {
+        val queued = ArrayDeque<() -> Unit>()
+        val executor: WarmUpExecutor = { action -> queued.addLast(action) }
+        fun drain() { while (queued.isNotEmpty()) queued.removeFirst().invoke() }
     }
 
     @Test
@@ -106,6 +114,62 @@ class OutputWarmUpTest {
         assertEquals("only the newest hold is armed", 60_000L, clock.pending?.first)
         assertTrue(warmUp.isOn)
         warmUp.stop()
+    }
+
+    @Test
+    fun aRequestReturnsAtOnceAndStartsOnTheWarmUpThread() {
+        val output = FakeOutput()
+        val thread = ManualExecutor()
+        val warmUp = OutputWarmUp(output, ManualScheduler().scheduler, execute = thread.executor)
+        warmUp.request(60_000)
+        // Nothing ran on the caller's thread, but it is already held.
+        assertEquals(0, output.starts)
+        assertTrue(warmUp.isHeld)
+        thread.drain()
+        assertEquals(1, output.starts)
+        assertTrue(warmUp.isOn)
+        warmUp.release()
+        assertFalse("released at once", warmUp.isHeld)
+        thread.drain()
+        assertEquals(1, output.stops)
+        assertFalse(warmUp.isOn)
+    }
+
+    @Test
+    fun aReleaseBeforeTheQueuedStartMeansItNeverStarts() {
+        val output = FakeOutput()
+        val thread = ManualExecutor()
+        val warmUp = OutputWarmUp(output, ManualScheduler().scheduler, execute = thread.executor)
+        warmUp.request(60_000)
+        warmUp.release("player_playing")
+        thread.drain()
+        assertEquals(0, output.starts)
+        assertFalse(warmUp.isHeld)
+    }
+
+    @Test
+    fun aFailedQueuedStartLetsItGo() {
+        val output = FakeOutput().apply { refuses = true }
+        val thread = ManualExecutor()
+        val warmUp = OutputWarmUp(output, ManualScheduler().scheduler, execute = thread.executor)
+        warmUp.request(60_000)
+        thread.drain()
+        assertFalse(warmUp.isHeld)
+    }
+
+    @Test
+    fun theMaximumHoldOfARequestLetsItGo() {
+        val output = FakeOutput()
+        val clock = ManualScheduler()
+        val thread = ManualExecutor()
+        var expired = 0
+        val warmUp = OutputWarmUp(output, clock.scheduler, { expired += 1 }, thread.executor)
+        warmUp.request(20)
+        thread.drain()
+        clock.fire()
+        assertFalse(warmUp.isHeld)
+        assertEquals(1, output.stops)
+        assertEquals(1, expired)
     }
 
     @Test

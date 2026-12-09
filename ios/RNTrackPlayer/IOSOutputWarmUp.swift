@@ -25,8 +25,9 @@
 //   never keeps the output on. An engine the system stopped (interruption, route change) counts
 //   as ended at the next look.
 // - The engine is built at the first press: an app that never warms never builds it.
-// - Locked: the module's queue starts and stops it, the main queue ends it on expiry, and the
-//   state publishers ask whether it runs.
+// - Off the main queue: its own serial queue starts and stops it and ends it on expiry (an engine
+//   start or a session activation on main delayed the play command; bench e2a). A lock guards
+//   only its flags, so the main queue's reads never wait for the engine.
 // - It logs through a closure (RNTrackPlayer passes IOSPlaybackLog), so the file builds alone in
 //   the RNTrackPlayerBackendCore test target.
 
@@ -59,7 +60,9 @@ protocol IOSSilentOutput: AnyObject {
 
 /// Plays a looping second of silence through the engine's main mixer.
 final class IOSSilentEngineOutput: IOSSilentOutput {
-    // Built at the first start (the warm-up's lock guards every call).
+    // Built at the first start. start() and stop() run on the warm-up's work queue only;
+    // isRunning is also read from the main queue, so `built` is set and read under its own lock.
+    private let builtLock = NSLock()
     private var built: (engine: AVAudioEngine, node: AVAudioPlayerNode)?
     private var silence: AVAudioPCMBuffer?
     private let log: (String) -> Void
@@ -69,16 +72,21 @@ final class IOSSilentEngineOutput: IOSSilentOutput {
     }
 
     var isRunning: Bool {
-        built?.engine.isRunning ?? false
+        builtLock.lock()
+        let engine = built?.engine
+        builtLock.unlock()
+        return engine?.isRunning ?? false
     }
 
     func start() -> Bool {
+        builtLock.lock()
         let (engine, node) = built ?? {
             let parts = (engine: AVAudioEngine(), node: AVAudioPlayerNode())
             parts.engine.attach(parts.node)
             built = parts
             return parts
         }()
+        builtLock.unlock()
         let format = engine.mainMixerNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             log("output_warm_up no_output_format")
@@ -114,83 +122,170 @@ final class IOSSilentEngineOutput: IOSSilentOutput {
     }
 
     func stop() {
-        built?.node.stop()
-        built?.engine.stop()
+        builtLock.lock()
+        let parts = built
+        builtLock.unlock()
+        parts?.node.stop()
+        parts?.engine.stop()
     }
 }
 
 /// Off, or on until stop(), the player's own start, or the maximum hold.
+///
+/// The module asks with request() and release(): both return at once and the work (audio session,
+/// engine start or stop) runs in order on the work queue. Starting the engine and activating the
+/// session take tens of milliseconds; on the main queue they delayed the play command that
+/// follows a short tap (bench e2a, 2026-12-09: about 73 ms, which ate most of the gain).
+/// start() and stop() are the synchronous steps that queue runs (tests call them directly).
 final class IOSOutputWarmUp {
     private let output: IOSSilentOutput
+    private let workQueue: DispatchQueue
     private let expiryQueue: DispatchQueue
+    // Guards the flags only, never the output's slow calls, so a read from the main queue
+    // (isHeld) never waits for an engine start.
     private let lock = NSLock()
     private var on = false
+    /// The latest ask was request() (not release()); its number tells a queued start or an
+    /// expiry whether a newer ask came since.
+    private var requested = false
+    private var generation = 0
     private var expiry: DispatchWorkItem?
     private let log: (String) -> Void
     /// Called on the expiry queue when the maximum hold ended the warm-up (the module then
     /// settles its audio session).
     var onExpired: () -> Void = {}
 
-    init(output: IOSSilentOutput, expiryQueue: DispatchQueue = .main, log: @escaping (String) -> Void = { _ in }) {
+    init(
+        output: IOSSilentOutput,
+        workQueue: DispatchQueue = DispatchQueue(label: "rntp.output-warm-up", qos: .userInitiated),
+        expiryQueue: DispatchQueue? = nil,
+        log: @escaping (String) -> Void = { _ in }
+    ) {
         self.output = output
-        self.expiryQueue = expiryQueue
+        self.workQueue = workQueue
+        self.expiryQueue = expiryQueue ?? workQueue
         self.log = log
     }
 
-    /// Whether it runs. An output the system stopped meanwhile ends it here.
+    /// Whether the silence runs now (false once the system stopped the engine; the next start
+    /// or stop cleans it up).
     var isOn: Bool {
         lock.lock()
         defer { lock.unlock() }
-        if on && !output.isRunning {
-            endLocked(reason: "output_stopped")
+        return on && output.isRunning
+    }
+
+    /// Whether the warm-up holds the audio session: asked for (its start may still be queued) or
+    /// running. The module keeps the session active meanwhile.
+    var isHeld: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return requested || (on && output.isRunning)
+    }
+
+    /// Asks for the warm-up for at most `maxHoldMs`, without waiting. On the work queue, unless a
+    /// release() came meanwhile: `beforeStart` (the module activates the session), then start();
+    /// `onFailed` runs there when the output could not start.
+    func request(maxHoldMs: Int, beforeStart: @escaping () -> Void = {}, onFailed: @escaping () -> Void = {}) {
+        lock.lock()
+        requested = true
+        generation += 1
+        let mine = generation
+        lock.unlock()
+        workQueue.async { [weak self] in
+            guard let self, self.isLatestRequest(mine) else { return }
+            beforeStart()
+            if !self.start(maxHoldMs: maxHoldMs, generation: mine) {
+                self.dropRequest(mine)
+                onFailed()
+            }
         }
-        return on
+    }
+
+    /// Ends the warm-up without waiting: on the work queue, after any queued start, then `then`.
+    func release(reason: String = "stopped", then: @escaping () -> Void = {}) {
+        lock.lock()
+        requested = false
+        generation += 1
+        lock.unlock()
+        workQueue.async { [weak self] in
+            self?.stop(reason: reason)
+            then()
+        }
     }
 
     /// Starts the silent output, or keeps it on, for at most `maxHoldMs` from now. Returns
-    /// whether it runs.
+    /// whether it runs. Synchronous: the work queue's step (tests call it directly).
     @discardableResult
     func start(maxHoldMs: Int) -> Bool {
         lock.lock()
-        defer { lock.unlock() }
-        if on && !output.isRunning {
-            endLocked(reason: "output_stopped")
+        let mine = generation
+        lock.unlock()
+        return start(maxHoldMs: maxHoldMs, generation: mine)
+    }
+
+    private func start(maxHoldMs: Int, generation armedBy: Int) -> Bool {
+        lock.lock()
+        let stoppedBySystem = on && !output.isRunning
+        lock.unlock()
+        if stoppedBySystem {
+            stop(reason: "output_stopped")
         }
-        if !on {
+        lock.lock()
+        let mustStart = !on
+        lock.unlock()
+        if mustStart {
             guard output.start() else { return false }
+            lock.lock()
             on = true
+            lock.unlock()
             log("output_warm_up started")
         }
-        expiry?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.end(reason: "expired") else { return }
+            self.dropRequest(armedBy)
             self.onExpired()
         }
+        lock.lock()
+        expiry?.cancel()
         expiry = item
+        lock.unlock()
         expiryQueue.asyncAfter(deadline: .now() + .milliseconds(maxHoldMs), execute: item)
         return true
     }
 
-    /// Ends the warm-up; nothing when it is off.
+    /// Ends the warm-up; nothing when it is off. Synchronous: the work queue's step.
     func stop(reason: String = "stopped") {
         _ = end(reason: reason)
     }
 
-    /// True when this call ended it.
+    /// True when this call ended it. The output stops outside the lock.
     private func end(reason: String) -> Bool {
         lock.lock()
-        defer { lock.unlock() }
-        return endLocked(reason: reason)
-    }
-
-    @discardableResult
-    private func endLocked(reason: String) -> Bool {
         expiry?.cancel()
         expiry = nil
-        guard on else { return false }
+        guard on else {
+            lock.unlock()
+            return false
+        }
         on = false
+        lock.unlock()
         output.stop()
         log("output_warm_up ended reason=\(reason)")
         return true
+    }
+
+    private func isLatestRequest(_ mine: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return requested && generation == mine
+    }
+
+    /// The ask numbered `mine` is over (its start failed or its hold expired), unless a newer
+    /// ask came since.
+    private func dropRequest(_ mine: Int) {
+        lock.lock()
+        if generation == mine { requested = false }
+        lock.unlock()
     }
 }
