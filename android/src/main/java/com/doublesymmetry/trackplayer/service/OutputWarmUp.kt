@@ -32,9 +32,10 @@ import android.os.Handler
 // - It ends on stop() (the finger left without playing), when the player itself plays (its own
 //   AudioTrack now runs; MusicService.emit), or after the app's maximum hold
 //   (`outputWarmUpMaxMs`), so a forgotten warm-up never keeps the output on.
-// - Off the main thread: its own thread (MusicService's HandlerThread) starts and stops it and
-//   ends it on expiry; opening the track and taking the focus on main delayed the play command
-//   (iOS bench e2a). A lock guards only its flags. Logs go through androidXfadeLog (safe in the
+// - Off the main thread: its own thread (MusicService's HandlerThread) starts and stops the
+//   track and ends it on expiry; doing that on main delayed the play command (iOS bench e2a).
+//   Only the focus is taken on main, at the press, so a later play command takes it after us.
+//   A lock guards only its flags. Logs go through androidXfadeLog (safe in the
 //   JVM tests, where android.util.Log is not available).
 
 /** The `outputWarmUpMaxMs` option. */
@@ -114,12 +115,13 @@ internal class OutputWarmUp(
 
     /** Asks for the warm-up for at most [maxHoldMs], without waiting; skipped if [release] comes first. */
     fun request(maxHoldMs: Long) {
-        output.takeFocus()
+        // Marked first, so a cancel still queued sees this press and keeps the focus for it.
         val mine = synchronized(lock) {
             requested = true
             generation += 1
             generation
         }
+        output.takeFocus()
         execute {
             val latest = synchronized(lock) { requested && generation == mine }
             if (latest && !start(maxHoldMs, mine)) {

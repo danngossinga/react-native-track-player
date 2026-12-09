@@ -1003,6 +1003,9 @@ class MusicService : HeadlessJsTaskService() {
         // the track runs on the warm-up's thread (OutputWarmUp), since on main it would delay the
         // play command that follows a short tap.
         outputWarmUp.request(outputWarmUpMaxHold.milliseconds)
+        // A play may have run while the player's state was read (a suspension): the warm-up's
+        // focus would then come after the player's, so it gives way at once.
+        if (!playerAllowsOutputWarmUp()) outputWarmUp.release("player_play_intent")
     }
 
     private suspend fun playerAllowsOutputWarmUp(): Boolean {
