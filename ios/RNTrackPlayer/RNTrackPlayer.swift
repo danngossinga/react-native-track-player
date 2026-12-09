@@ -904,7 +904,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         // would without a warm-up.
         // It runs on the warm-up's own queue; the session is settled on main, like everywhere.
         outputWarmUp.onExpired = { [weak self] in
-            DispatchQueue.main.async { self?.configureAudioSession() }
+            DispatchQueue.main.async { self?.settleAudioSessionAfterWarmUp() }
         }
 
         hasInitialized = true
@@ -913,30 +913,22 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
 
 
     private func configureAudioSession() {
-        let hasItem: Bool
-        let playIntent: Bool
-        if useOrchestratedCrossfade {
-            hasItem = playbackOrchestrator.currentIndex >= 0
-            playIntent = playbackOrchestrator.playWhenReady
-        } else {
-            let routedBackend = playbackBackendFacade?.currentBackend as? IOSPlaybackBackendRouting
-            hasItem = routedBackend?.kind == .standard
-                ? (routedBackend!.currentIndex >= 0)
-                : (player.currentItem != nil)
-            playIntent = routedBackend?.publicPlayWhenReady ?? player.playWhenReady
+        let hasItem = hasLogicalItem()
+        let playIntent = useOrchestratedCrossfade
+            ? playbackOrchestrator.playWhenReady
+            : ((playbackBackendFacade?.currentBackend as? IOSPlaybackBackendRouting)?.publicPlayWhenReady ?? player.playWhenReady)
+        // Output warm-up (step 5b): the session stays active for it while it runs (it ends once
+        // the player plays: endOutputWarmUpIfPlaying). Held already while its start is queued.
+        // Unless the player means to play (playerMeansToPlay): its own sound never plays in the
+        // warm-up's mixing session.
+        if outputWarmUp.isHeld && !playerMeansToPlay() {
+            activateAudioSessionForWarmUp()
+            return
         }
         // activate the audio session when there is an item to be played
         // and the player has been configured to start when it is ready loading.
-        // First, even while the output warm-up holds the session: the player's own sound never
-        // plays in the warm-up's mixing session.
         if hasItem && playIntent {
             activateAudioSessionForPlayback()
-            return
-        }
-        // Output warm-up (step 5b): the session stays active for it while it runs (it ends once
-        // the player plays: endOutputWarmUpIfPlaying). Held already while its start is queued.
-        if outputWarmUp.isHeld {
-            activateAudioSessionForWarmUp()
             return
         }
         if !hasItem {
@@ -1513,7 +1505,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
                             DispatchQueue.main.async { self?.configureAudioSessionIfPlayIntent() }
                         },
                         // Nothing runs: the session settles as it would without a warm-up.
-                        onFailed: { [weak self] in DispatchQueue.main.async { self?.configureAudioSession() } }
+                        onFailed: { [weak self] in DispatchQueue.main.async { self?.settleAudioSessionAfterWarmUp() } }
                     )
                 }
             } else {
@@ -1521,9 +1513,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
                 // it would without a warm-up (configureAudioSession keeps it as the player needs).
                 self.outputWarmUp.release { [weak self] in
                     DispatchQueue.main.async {
-                        // A newer press already holds the session again: leave it to that one.
-                        guard let self, !self.outputWarmUp.isHeld else { return }
-                        self.configureAudioSession()
+                        self?.settleAudioSessionAfterWarmUp()
                     }
                 }
             }
@@ -1939,20 +1929,51 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         // Queued after any start still pending, so a start never outlives the player's first play.
         // Then settled on main, as for every other release: playing, so the app's category.
         outputWarmUp.release(reason: "player_playing") { [weak self] in
-            DispatchQueue.main.async {
-                guard let self, !self.outputWarmUp.isHeld else { return }
-                self.configureAudioSession()
-            }
+            DispatchQueue.main.async { self?.settleAudioSessionAfterWarmUp() }
         }
+    }
+
+    /// The player means to play: it plays, or it is asked to and its track is loading, buffering
+    /// or ready. The negation of outputWarmUpWanted, so a play intent left over after the queue
+    /// ended (state ended, playWhenReady still true) does not count, as for the warm-up itself.
+    private func playerMeansToPlay() -> Bool {
+        let backend = playbackBackendFacade?.currentBackend as? IOSPlaybackBackendRouting
+        let state = backend?.playbackState
+        return !outputWarmUpWanted(
+            playWhenReady: backend?.publicPlayWhenReady ?? false,
+            playing: state == .playing,
+            settling: state == .loading || state == .buffering || state == .ready
+        )
+    }
+
+    /// Once the warm-up has ended (release, expiry, failure), on main. The player's session when
+    /// it means to play; none when there is no track (deactivated, so another app may resume);
+    /// otherwise the session stays as the warm-up left it (mixing: it pauses nobody), so a
+    /// leftover play intent never pauses another app after a press that turned into a scroll.
+    private func settleAudioSessionAfterWarmUp() {
+        // A newer press already holds the session again: leave it to that one.
+        guard !outputWarmUp.isHeld else { return }
+        if playerMeansToPlay() || !hasLogicalItem() {
+            configureAudioSession()
+        } else if shouldResumePlaybackAfterInterruptionEnds {
+            // With autoHandleInterruptions the warm-up's session did not mix and paused another
+            // app; give it back, as Android gives its transient focus back on a scroll.
+            try? audioSessionController.deactivateSession()
+        }
+    }
+
+    /// Whether the active backend has a track, as configureAudioSession reads it.
+    private func hasLogicalItem() -> Bool {
+        if useOrchestratedCrossfade { return playbackOrchestrator.currentIndex >= 0 }
+        let routedBackend = playbackBackendFacade?.currentBackend as? IOSPlaybackBackendRouting
+        return routedBackend?.kind == .standard
+            ? (routedBackend!.currentIndex >= 0)
+            : (player.currentItem != nil)
     }
 
     /// Settles the session only when the player means to play (see the warm-up's beforeStart).
     private func configureAudioSessionIfPlayIntent() {
-        let routedBackend = playbackBackendFacade?.currentBackend as? IOSPlaybackBackendRouting
-        let playIntent = useOrchestratedCrossfade
-            ? playbackOrchestrator.playWhenReady
-            : (routedBackend?.publicPlayWhenReady ?? player.playWhenReady)
-        if playIntent { configureAudioSession() }
+        if playerMeansToPlay() { configureAudioSession() }
     }
 
     // MARK: - QueuedAudioPlayer Event Handlers
@@ -1960,6 +1981,10 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     func handleAudioPlayerStateChange(source: QueuedAudioPlayer, state: AVPlayerWrapperState) {
         guard playbackBackendAuthority.isAuthoritative(.standard, identity: source) else { return }
         if state == .playing { endOutputWarmUpIfPlaying() }
+        // Output warm-up: once the player means to play (loading with play intent), the app's
+        // category replaces the warm-up's mixing one before the first sound. Ping-pong does this
+        // in its own state change (didChangeState -> configureAudioSession).
+        if outputWarmUp.isHeld { configureAudioSession() }
         emit(
             event: EventType.PlaybackState,
             body: getPlaybackStateBodyKeyValues(
