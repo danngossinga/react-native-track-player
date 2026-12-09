@@ -22,8 +22,8 @@
 // - It ends on stop() (the finger left without playing), when the player itself plays (its own
 //   output now runs; RNTrackPlayer.endOutputWarmUpIfPlaying, from both backends' state
 //   publications), or after the app's maximum hold (`outputWarmUpMaxMs`), so a forgotten warm-up
-//   never keeps the output on. An engine the system stopped (interruption, route change) counts
-//   as ended at the next look.
+//   never keeps the output on. An engine the system stopped (interruption, route change) no
+//   longer holds the session at once (isOn, isHeld); the next start or stop cleans it up.
 // - The engine is built at the first press: an app that never warms never builds it.
 // - Off the main queue: its own serial queue starts and stops it and ends it on expiry (an engine
 //   start or a session activation on main delayed the play command; bench e2a). A lock guards
@@ -176,11 +176,13 @@ final class IOSOutputWarmUp {
     }
 
     /// Whether the warm-up holds the audio session: asked for (its start may still be queued) or
-    /// running. The module keeps the session active meanwhile.
+    /// running. The module keeps the session active meanwhile. Not once the system stopped the
+    /// engine (an interruption): the session is then left to the module's usual rules.
     var isHeld: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return requested || (on && output.isRunning)
+        if on && !output.isRunning { return false }
+        return requested || on
     }
 
     /// Asks for the warm-up for at most `maxHoldMs`, without waiting. On the work queue, unless a

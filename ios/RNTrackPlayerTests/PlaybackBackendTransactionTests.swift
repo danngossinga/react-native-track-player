@@ -1950,6 +1950,34 @@ final class OutputWarmUpTests: XCTestCase {
         XCTAssertEqual(output.starts, 0)
     }
 
+    func testANewPressRightAfterACancelRunsAgain() {
+        let output = FakeOutput()
+        let work = DispatchQueue(label: "output-warm-up-work")
+        let warmUp = IOSOutputWarmUp(output: output, workQueue: work)
+        warmUp.request(maxHoldMs: 60_000)
+        work.sync {}
+        warmUp.release()
+        warmUp.request(maxHoldMs: 60_000)
+        XCTAssertTrue(warmUp.isHeld, "the newer press holds the session at once")
+        work.sync {}
+        XCTAssertTrue(warmUp.isOn)
+        XCTAssertEqual(output.starts, 2)
+        XCTAssertEqual(output.stops, 1)
+        warmUp.stop()
+    }
+
+    func testAnEngineTheSystemStoppedNoLongerHoldsTheSession() {
+        let output = FakeOutput()
+        let work = DispatchQueue(label: "output-warm-up-work")
+        let warmUp = IOSOutputWarmUp(output: output, workQueue: work)
+        warmUp.request(maxHoldMs: 60_000)
+        work.sync {}
+        output.isRunning = false
+        XCTAssertFalse(warmUp.isHeld)
+        warmUp.release()
+        work.sync {}
+    }
+
     func testAFailedQueuedStartLetsTheSessionGoAndTellsTheModule() {
         let output = FakeOutput()
         output.refuses = true

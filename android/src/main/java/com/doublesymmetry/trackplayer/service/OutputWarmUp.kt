@@ -60,7 +60,16 @@ internal fun outputWarmUpWanted(playWhenReady: Boolean, playing: Boolean, settli
 internal interface SilentOutput {
     /** Starts playing silence; false when the output could not start (the warm-up is then off). */
     fun start(): Boolean
+    /** Stops the silence; the focus stays until [giveFocusBack]. */
     fun stop()
+    /**
+     * Takes the audio focus at once, on the caller's thread (main), before the start is queued:
+     * a play command that follows can then only take it after us, never before (taking it after
+     * the player would pause the player). Cheap: one system call. Nothing when still held.
+     */
+    fun takeFocus() {}
+    /** Gives the focus back; nothing when not held. */
+    fun giveFocusBack() {}
 }
 
 /** Runs [action] after [delayMs]; the returned function cancels it. */
@@ -105,6 +114,7 @@ internal class OutputWarmUp(
 
     /** Asks for the warm-up for at most [maxHoldMs], without waiting; skipped if [release] comes first. */
     fun request(maxHoldMs: Long) {
+        output.takeFocus()
         val mine = synchronized(lock) {
             requested = true
             generation += 1
@@ -112,7 +122,10 @@ internal class OutputWarmUp(
         }
         execute {
             val latest = synchronized(lock) { requested && generation == mine }
-            if (latest && !start(maxHoldMs, mine)) dropRequest(mine)
+            if (latest && !start(maxHoldMs, mine)) {
+                dropRequest(mine)
+                giveFocusBackIfUnwanted()
+            }
         }
     }
 
@@ -122,7 +135,11 @@ internal class OutputWarmUp(
             requested = false
             generation += 1
         }
-        execute { stop(reason) }
+        execute {
+            stop(reason)
+            // Also when nothing started (released before its queued start ran).
+            giveFocusBackIfUnwanted()
+        }
     }
 
     /** Starts the silent output, or keeps it on, for at most [maxHoldMs] from now. Synchronous. */
@@ -138,10 +155,9 @@ internal class OutputWarmUp(
         previous?.invoke()
         val cancel = schedule(maxHoldMs) {
             synchronized(lock) { cancelExpiry = null }
-            if (end("expired")) {
-                dropRequest(armedBy)
-                onExpired()
-            }
+            // Dropped first, so end() gives the focus back unless a newer press wants it.
+            dropRequest(armedBy)
+            if (end("expired")) onExpired()
         }
         synchronized(lock) { cancelExpiry = cancel }
         return true
@@ -166,8 +182,17 @@ internal class OutputWarmUp(
         }
         cancel?.invoke()
         output.stop()
+        giveFocusBackIfUnwanted()
         androidXfadeLog("output_warm_up ended reason=$reason")
         return true
+    }
+
+    /**
+     * The focus taken at a press goes back once nothing wants it: no newer press asked since (its
+     * focus, taken on main before its start was queued, is the same one and must stay).
+     */
+    private fun giveFocusBackIfUnwanted() {
+        if (!synchronized(lock) { requested }) output.giveFocusBack()
     }
 
     /** The ask numbered [mine] is over (its start failed or its hold expired), unless a newer one came. */
@@ -190,16 +215,14 @@ internal class OutputWarmUp(
 
 /**
  * Plays silence on a stream AudioTrack with the player's usage (media, music), fed by its own
- * thread, and holds a transient audio focus meanwhile when [takesFocus] says so. When another
- * player, ours included, takes the focus, it gives the focus back, keeps the silence running and
- * tells [onFocusLost] (main thread).
+ * thread. With [takesFocus], it holds a transient audio focus from the press (takeFocus, main
+ * thread) until OutputWarmUp gives it back (nothing wants the warm-up any more). When another player, ours included, takes the focus, it gives the focus
+ * back, keeps the silence running and tells [onFocusLost] (on the warm-up's thread).
  */
 internal class AudioTrackSilentOutput(
     context: Context,
-    /** The warm-up's thread: every call comes from it, and focus changes are handed to it. */
+    /** The warm-up's thread: start and stop come from it, and focus losses are handed to it. */
     private val handler: Handler,
-    /** Held while checking [takesFocus] and requesting the focus (see MusicService). */
-    private val focusLock: Any,
     private val takesFocus: () -> Boolean,
     private val onFocusLost: () -> Unit
 ) : SilentOutput {
@@ -241,12 +264,10 @@ internal class AudioTrackSilentOutput(
             created.release()
             return false
         }
-        synchronized(focusLock) { if (takesFocus()) requestFocus() }
         try {
             created.play()
         } catch (error: IllegalStateException) {
             created.release()
-            abandonFocus()
             return false
         }
         track = created
@@ -279,55 +300,70 @@ internal class AudioTrackSilentOutput(
             running.release()
         }
         track = null
-        abandonFocus()
     }
 
-    // On any loss, only the focus is given back: the silence keeps the output warm until the
-    // warm-up ends (the player plays, the finger leaves, or the maximum hold). Holding a focus we
-    // lost would make the system think we still want it back.
-    // The system calls it on the main thread (before Android 8) or on the given handler: either
-    // way the work goes to the warm-up's thread, which owns the focus fields.
-    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        if (change < 0) {
-            handler.post {
-                abandonFocus()
-                onFocusLost()
-            }
-        }
-    }
-
+    // The focus is taken on the main thread and given back on the warm-up's thread: its fields
+    // are read and written under this lock only.
+    private val focusLock = Any()
     // The request object (Android 8+) is kept apart from the listener: AudioFocusRequest does not
     // exist before API 26, so it is never type-tested there.
     private var focusRequest: Any? = null
-    private var holdsFocus = false
+    private var focusListener: AudioManager.OnAudioFocusChangeListener? = null
+    /** Numbers each focus taken, so a late loss of an older one leaves a newer one alone. */
+    private var focusGeneration = 0
 
     // The request API before Android 8.
     @Suppress("DEPRECATION")
-    private fun requestFocus() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-                .setAudioAttributes(attributes)
-                .setOnAudioFocusChangeListener(focusListener, handler)
-                .build()
-            audioManager.requestAudioFocus(request)
-            focusRequest = request
-        } else {
-            audioManager.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+    override fun takeFocus() {
+        if (!takesFocus()) return
+        synchronized(focusLock) {
+            if (focusListener != null) return // Still held from an earlier press.
+            focusGeneration += 1
+            val mine = focusGeneration
+            // On any loss, only the focus is given back: the silence keeps the output warm until
+            // the warm-up ends (the player plays, the finger leaves, or the maximum hold). Holding
+            // a focus we lost would make the system think we still want it back. The system calls
+            // it on the main thread (before Android 8) or on the handler: the work goes to the
+            // warm-up's thread either way.
+            val listener = AudioManager.OnAudioFocusChangeListener { change ->
+                if (change < 0) {
+                    handler.post {
+                        if (giveFocusBack(onlyGeneration = mine)) onFocusLost()
+                    }
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(attributes)
+                    .setOnAudioFocusChangeListener(listener, handler)
+                    .build()
+                audioManager.requestAudioFocus(request)
+                focusRequest = request
+            } else {
+                audioManager.requestAudioFocus(listener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            }
+            focusListener = listener
         }
-        holdsFocus = true
     }
 
+    override fun giveFocusBack() {
+        giveFocusBack(onlyGeneration = null)
+    }
+
+    /** True when a focus was given back; [onlyGeneration] limits it to that focus. */
     // The abandon API before Android 8.
     @Suppress("DEPRECATION")
-    private fun abandonFocus() {
-        if (!holdsFocus) return
-        holdsFocus = false
+    private fun giveFocusBack(onlyGeneration: Int?): Boolean = synchronized(focusLock) {
+        val listener = focusListener ?: return false
+        if (onlyGeneration != null && onlyGeneration != focusGeneration) return false
+        focusListener = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             (focusRequest as? AudioFocusRequest)?.let { audioManager.abandonAudioFocusRequest(it) }
             focusRequest = null
         } else {
-            audioManager.abandonAudioFocus(focusListener)
+            audioManager.abandonAudioFocus(listener)
         }
+        true
     }
 
     private companion object {

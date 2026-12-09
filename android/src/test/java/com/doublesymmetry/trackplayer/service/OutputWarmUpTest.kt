@@ -20,6 +20,19 @@ class OutputWarmUpTest {
             return true
         }
         override fun stop() { stops += 1 }
+        var holdsFocus = false
+        var focusTaken = 0
+        var focusGivenBack = 0
+        override fun takeFocus() {
+            if (holdsFocus) return
+            holdsFocus = true
+            focusTaken += 1
+        }
+        override fun giveFocusBack() {
+            if (!holdsFocus) return
+            holdsFocus = false
+            focusGivenBack += 1
+        }
     }
 
     /** A scheduler the test runs by hand: the latest action still armed, with its delay. */
@@ -122,8 +135,9 @@ class OutputWarmUpTest {
         val thread = ManualExecutor()
         val warmUp = OutputWarmUp(output, ManualScheduler().scheduler, execute = thread.executor)
         warmUp.request(60_000)
-        // Nothing ran on the caller's thread, but it is already held.
+        // Only the focus was taken on the caller's thread, so a play command after it comes second.
         assertEquals(0, output.starts)
+        assertTrue(output.holdsFocus)
         assertTrue(warmUp.isHeld)
         thread.drain()
         assertEquals(1, output.starts)
@@ -133,6 +147,23 @@ class OutputWarmUpTest {
         thread.drain()
         assertEquals(1, output.stops)
         assertFalse(warmUp.isOn)
+        assertFalse("focus given back", output.holdsFocus)
+    }
+
+    @Test
+    fun aNewPressRightAfterACancelKeepsItsFocus() {
+        val output = FakeOutput()
+        val thread = ManualExecutor()
+        val warmUp = OutputWarmUp(output, ManualScheduler().scheduler, execute = thread.executor)
+        warmUp.request(60_000)
+        thread.drain()
+        warmUp.release()
+        warmUp.request(60_000)
+        thread.drain()
+        assertTrue(warmUp.isOn)
+        assertTrue(output.holdsFocus)
+        assertEquals("one focus, never given back in between", 1, output.focusTaken)
+        assertEquals(0, output.focusGivenBack)
     }
 
     @Test
@@ -145,6 +176,7 @@ class OutputWarmUpTest {
         thread.drain()
         assertEquals(0, output.starts)
         assertFalse(warmUp.isHeld)
+        assertFalse("focus given back", output.holdsFocus)
     }
 
     @Test
@@ -155,6 +187,7 @@ class OutputWarmUpTest {
         warmUp.request(60_000)
         thread.drain()
         assertFalse(warmUp.isHeld)
+        assertFalse("focus given back", output.holdsFocus)
     }
 
     @Test
@@ -170,6 +203,7 @@ class OutputWarmUpTest {
         assertFalse(warmUp.isHeld)
         assertEquals(1, output.stops)
         assertEquals(1, expired)
+        assertFalse("focus given back", output.holdsFocus)
     }
 
     @Test

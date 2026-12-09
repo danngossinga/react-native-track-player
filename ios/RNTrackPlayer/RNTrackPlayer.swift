@@ -1486,7 +1486,11 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
                 // Always, even when the warm-up already ended by itself: the session settles as
                 // it would without a warm-up (configureAudioSession keeps it as the player needs).
                 self.outputWarmUp.release { [weak self] in
-                    DispatchQueue.main.async { self?.configureAudioSession() }
+                    DispatchQueue.main.async {
+                        // A newer press already holds the session again: leave it to that one.
+                        guard let self, !self.outputWarmUp.isHeld else { return }
+                        self.configureAudioSession()
+                    }
                 }
             }
             resolve(NSNull())

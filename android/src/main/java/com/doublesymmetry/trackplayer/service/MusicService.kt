@@ -90,32 +90,26 @@ class MusicService : HeadlessJsTaskService() {
     private val standardSeekTimeout = TimeoutSetting(DEFAULT_STANDARD_SEEK_TIMEOUT_MS)
     /** The longest the output stays warm when nobody stops it (`outputWarmUpMaxMs`). */
     private val outputWarmUpMaxHold = TimeoutSetting(DEFAULT_OUTPUT_WARM_UP_MAX_MS)
-    /**
-     * Silence on the output while a finger is on a song (time to first sound, step 5b;
-     * OutputWarmUp). Created at first use (the state publications ask it too); its AudioTrack
-     * opens only on a press. It takes a transient audio focus only when the player handles it
-     * (`autoHandleInterruptions`), as playing does.
-     */
+    /** The output warm-up's own thread (OutputWarmUp): its track starts and stops there. */
     private val outputWarmUpThread: HandlerThread by lazy {
         HandlerThread("rntp-output-warm-up").apply { start() }
     }
     private val outputWarmUpHandler: Handler by lazy { Handler(outputWarmUpThread.looper) }
+    /** Set by onDestroy: the warm-up's thread is gone, nothing more goes to it. */
+    private var outputWarmUpClosed = false
     /**
-     * Guards [playIntentSincePress] and the warm-up's focus request together, so the warm-up's
-     * thread never requests the focus just after the player did (it would pause the player).
+     * Silence on the output while a finger is on a song (time to first sound, step 5b;
+     * OutputWarmUp). Created at first use; its AudioTrack opens only on a press. It takes a
+     * transient audio focus (on main, at the press) only when the player handles it
+     * (`autoHandleInterruptions`), as playing does. Kept as a Lazy so the playing publication and
+     * onDestroy can skip it (and its thread) in an app that never warmed.
      */
-    private val outputWarmUpFocusLock = Any()
-    /** A play came since the last press: the warm-up's queued start must not take the focus. */
-    private var playIntentSincePress = false
-    // Kept as a Lazy so the playing publication and onDestroy can skip it (and its thread) in an
-    // app that never warmed.
     private val outputWarmUpLazy: Lazy<OutputWarmUp> = lazy {
         OutputWarmUp(
             AudioTrackSilentOutput(
                 this,
                 outputWarmUpHandler,
-                focusLock = outputWarmUpFocusLock,
-                takesFocus = { orchestratorHandlesAudioFocus && !playIntentSincePress },
+                takesFocus = { orchestratorHandlesAudioFocus },
                 // The player (or another app) took the focus: the warm-up gave it back and keeps
                 // its silence until the player's own output plays (emit), the finger leaves, or
                 // the maximum hold. Stopping here would let the output go cold before the
@@ -979,14 +973,8 @@ class MusicService : HeadlessJsTaskService() {
         withActivePlaybackBackend { it.replaceQueue(items) }
     }
 
-    /** The player is about to ask for the focus: a queued warm-up start must not take it after. */
-    private fun notePlayIntentForOutputWarmUp() {
-        synchronized(outputWarmUpFocusLock) { playIntentSincePress = true }
-    }
-
     @MainThread
     suspend fun play() {
-        notePlayIntentForOutputWarmUp()
         withActivePlaybackBackend { backend ->
             backend.play()
             if (backend.type == PlaybackBackendType.PING_PONG) {
@@ -1007,14 +995,13 @@ class MusicService : HeadlessJsTaskService() {
     @MainThread
     suspend fun setOutputWarm(warm: Boolean) {
         if (!warm) {
-            outputWarmUp.release()
+            if (!outputWarmUpClosed) outputWarmUp.release()
             return
         }
-        if (!playerAllowsOutputWarmUp()) return
-        synchronized(outputWarmUpFocusLock) { playIntentSincePress = false }
-        // Off the main thread (OutputWarmUp): opening the track and taking the focus would delay
-        // the play command that follows a short tap. A play that comes before the queued start
-        // takes the focus first; the start then skips the focus (playIntentSincePress).
+        if (!playerAllowsOutputWarmUp() || outputWarmUpClosed) return
+        // The focus is taken here, on main, before any later play command can take it; opening
+        // the track runs on the warm-up's thread (OutputWarmUp), since on main it would delay the
+        // play command that follows a short tap.
         outputWarmUp.request(outputWarmUpMaxHold.milliseconds)
     }
 
@@ -1032,7 +1019,6 @@ class MusicService : HeadlessJsTaskService() {
 
     @MainThread
     suspend fun setPlayWhenReady(value: Boolean) {
-        if (value) notePlayIntentForOutputWarmUp()
         withActivePlaybackBackend { backend ->
             if (value) backend.play() else backend.pause()
             if (backend.type == PlaybackBackendType.PING_PONG) {
@@ -1639,7 +1625,7 @@ class MusicService : HeadlessJsTaskService() {
         // Output warm-up (step 5b): it ends once the player itself plays, whose output now runs.
         // Every state publication passes here.
         if (event == MusicEvents.PLAYBACK_STATE && data?.getString(STATE_KEY) == com.doublesymmetry.trackplayer.model.State.Playing.state &&
-            outputWarmUpLazy.isInitialized()
+            outputWarmUpLazy.isInitialized() && !outputWarmUpClosed
         ) {
             outputWarmUp.release("player_playing")
         }
@@ -1696,7 +1682,8 @@ class MusicService : HeadlessJsTaskService() {
     @MainThread
     override fun onDestroy() {
         super.onDestroy()
-        if (outputWarmUpLazy.isInitialized()) {
+        if (outputWarmUpLazy.isInitialized() && !outputWarmUpClosed) {
+            outputWarmUpClosed = true
             outputWarmUp.release("service_destroyed")
             // Its last work (the release above) runs, then the thread ends.
             outputWarmUpThread.quitSafely()
