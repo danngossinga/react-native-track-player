@@ -13,9 +13,10 @@
 //
 // Choices a reader could not guess:
 // - Silence through an AVAudioEngine, not a muted AVPlayer: nothing to load, and it starts at once.
-// - It starts even when another app plays (app owner, 2026-12-09): the session is activated as
-//   for playback, so a touch that turns into a scroll may pause the other app's audio, as on
-//   Android, where the warm-up takes the audio focus.
+// - It starts even when another app plays (app owner, 2026-12-09), with a session that mixes
+//   with other apps (RNTrackPlayer.activateAudioSessionForWarmUp): a touch that turns into a
+//   scroll does not pause the other app, as on Android, where the app's player takes no focus.
+//   The player's own start sets the app's category back and pauses the other app, as before.
 // - It never runs while the app's player means to play (play intent on a loading, buffering or
 //   ready track, or playing; outputWarmUpWanted): its output already runs or is about to. Same rule as Android, where the
 //   warm-up's focus would pause the player.

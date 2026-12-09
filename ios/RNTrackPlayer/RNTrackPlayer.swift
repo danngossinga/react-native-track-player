@@ -805,6 +805,26 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         }
     }
 
+    /// Output warm-up (step 5b): the session for the silence alone mixes with other apps, so a
+    /// press that turns into a scroll does not pause another app's audio. Same as Android, where
+    /// the app's player takes no audio focus (no autoHandleInterruptions) and the warm-up none
+    /// either. The player's own start (activateAudioSessionForPlayback, at play) sets the app's
+    /// category back, which pauses the other app as playing always did.
+    private func activateAudioSessionForWarmUp() {
+        let options = sessionCategoryOptions.union(.mixWithOthers)
+        if #available(iOS 11.0, *) {
+            try? AVAudioSession.sharedInstance().setCategory(
+                sessionCategory,
+                mode: sessionCategoryMode,
+                policy: sessionCategoryPolicy,
+                options: options
+            )
+        } else {
+            try? AVAudioSession.sharedInstance().setCategory(sessionCategory, mode: sessionCategoryMode, options: options)
+        }
+        try? audioSessionController.activateSession()
+    }
+
     @objc(setupPlayer:resolver:rejecter:)
     public func setupPlayer(config: [String: Any], resolve: RCTPromiseResolveBlock, reject: RCTPromiseRejectBlock) {
         if hasInitialized {
@@ -887,7 +907,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         // Output warm-up (step 5b): the session stays active for it while it runs (it ends once
         // the player plays: endOutputWarmUpIfPlaying). Held already while its start is queued.
         if outputWarmUp.isHeld {
-            activateAudioSessionForPlayback()
+            activateAudioSessionForWarmUp()
             return
         }
         if useOrchestratedCrossfade {
@@ -1477,7 +1497,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
                     // the engine's output is the session's.
                     self.outputWarmUp.request(
                         maxHoldMs: self.outputWarmUpMaxHold.milliseconds,
-                        beforeStart: { [weak self] in self?.activateAudioSessionForPlayback() },
+                        beforeStart: { [weak self] in self?.activateAudioSessionForWarmUp() },
                         // Nothing runs: the session settles as it would without a warm-up.
                         onFailed: { [weak self] in DispatchQueue.main.async { self?.configureAudioSession() } }
                     )
