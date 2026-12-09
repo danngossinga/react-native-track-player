@@ -1828,10 +1828,12 @@ final class OutputWarmUpTests: XCTestCase {
     }
 
     func testAPressWarmsOnlyWhenThePlayerNeitherMeansToPlayNorPlays() {
-        XCTAssertTrue(outputWarmUpWanted(playWhenReady: false, playing: false))
-        XCTAssertFalse(outputWarmUpWanted(playWhenReady: true, playing: false), "loading or buffering to play")
-        XCTAssertFalse(outputWarmUpWanted(playWhenReady: false, playing: true))
-        XCTAssertFalse(outputWarmUpWanted(playWhenReady: true, playing: true))
+        XCTAssertTrue(outputWarmUpWanted(playWhenReady: false, playing: false, settling: false))
+        XCTAssertTrue(outputWarmUpWanted(playWhenReady: false, playing: false, settling: true), "paused on a loaded track")
+        XCTAssertFalse(outputWarmUpWanted(playWhenReady: true, playing: false, settling: true), "loading or buffering to play")
+        XCTAssertTrue(outputWarmUpWanted(playWhenReady: true, playing: false, settling: false), "play intent left after the queue ended")
+        XCTAssertFalse(outputWarmUpWanted(playWhenReady: false, playing: true, settling: false))
+        XCTAssertFalse(outputWarmUpWanted(playWhenReady: true, playing: true, settling: false))
     }
 
     func testAnOutputTheSystemStoppedEndsItAndANewPressStartsItAgain() {

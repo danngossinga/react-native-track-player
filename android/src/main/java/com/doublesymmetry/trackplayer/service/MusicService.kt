@@ -99,8 +99,11 @@ class MusicService : HeadlessJsTaskService() {
             AudioTrackSilentOutput(
                 this,
                 takesFocus = { orchestratorHandlesAudioFocus },
-                // The player (or another app) took the focus: the warm-up gives way.
-                onFocusLost = { outputWarmUp.stop("focus_lost") }
+                // The player (or another app) took the focus: the warm-up gave it back and keeps
+                // its silence until the player's own output plays (emit), the finger leaves, or
+                // the maximum hold. Stopping here would let the output go cold before the
+                // player's AudioTrack opens (its focus request comes first).
+                onFocusLost = { androidXfadeLog("output_warm_up focus_given_back") }
             ),
             OutputWarmUp.mainScheduler()
         )
@@ -972,7 +975,8 @@ class MusicService : HeadlessJsTaskService() {
      * release), false when the finger left without playing. Warming starts silence on the output
      * ([OutputWarmUp]) unless the player means to play ([outputWarmUpWanted]: its output runs or is
      * about to, and the warm-up's focus would pause it); it ends by itself when the player plays
-     * (see [emit]), when the player takes the focus, or after `outputWarmUpMaxMs`. iOS:
+     * (see [emit]) or after `outputWarmUpMaxMs`; when the player takes the focus, the warm-up gives
+     * the focus back but keeps its silence until then. iOS:
      * RNTrackPlayer.setOutputWarm.
      */
     @MainThread
@@ -989,7 +993,14 @@ class MusicService : HeadlessJsTaskService() {
 
     private suspend fun playerAllowsOutputWarmUp(): Boolean {
         val snapshot = runCatching { getPlaybackBackendReadSnapshot() }.getOrNull() ?: return false
-        return outputWarmUpWanted(snapshot.playWhenReady, snapshot.playbackState == AudioPlayerState.PLAYING)
+        val state = snapshot.playbackState
+        return outputWarmUpWanted(
+            playWhenReady = snapshot.playWhenReady,
+            playing = state == AudioPlayerState.PLAYING,
+            settling = state == AudioPlayerState.LOADING ||
+                state == AudioPlayerState.BUFFERING ||
+                state == AudioPlayerState.READY
+        )
     }
 
     @MainThread

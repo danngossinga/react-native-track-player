@@ -25,9 +25,11 @@ import android.os.Looper
 //   warm-up activates the audio session (app owner, 2026-12-09: warm even when another app
 //   plays), and resumes when the finger leaves without playing (the focus is given back).
 //   Transient, not permanent: an app that loses a permanent focus stops for good, ours included.
-// - It never runs while the app's player means to play (play intent or playing,
-//   [outputWarmUpWanted]): its focus would pause the player. When the player takes the focus
-//   (it plays), the warm-up hears the loss and ends.
+// - It never runs while the app's player means to play (play intent on a loading, buffering or
+//   ready track, or playing; [outputWarmUpWanted]): its focus would pause the player. When the
+//   player takes the focus (it plays), the warm-up gives the focus back at once but keeps its
+//   silence running until the player's own output plays (MusicService.emit): the player's
+//   AudioTrack opens a little after its focus request, and the output must not go cold between.
 // - It ends on stop() (the finger left without playing), when the player itself plays (its own
 //   AudioTrack now runs; MusicService.emit), or after the app's maximum hold
 //   (`outputWarmUpMaxMs`), so a forgotten warm-up never keeps the output on.
@@ -44,10 +46,14 @@ internal const val OUTPUT_WARM_UP_MAX_KEY = "outputWarmUpMaxMs"
 internal const val DEFAULT_OUTPUT_WARM_UP_MAX_MS = 10_000L
 
 /**
- * Whether a press may warm the output: not while the player means to play ([playWhenReady]) or
- * plays, since its output already runs or is about to. Same rule as iOS (outputWarmUpWanted).
+ * Whether a press may warm the output: not while the player plays, nor while it means to play
+ * ([playWhenReady]) a track it is still settling ([settling]: loading, buffering or ready), since
+ * its output already runs or is about to. A play intent left over after the queue ended, failed or
+ * stopped ([settling] false) does not count: nothing is about to play then. Same rule as iOS
+ * (outputWarmUpWanted).
  */
-internal fun outputWarmUpWanted(playWhenReady: Boolean, playing: Boolean): Boolean = !playWhenReady && !playing
+internal fun outputWarmUpWanted(playWhenReady: Boolean, playing: Boolean, settling: Boolean): Boolean =
+    !playing && !(playWhenReady && settling)
 
 /** What keeps the output running; the real one is [AudioTrackSilentOutput], tests use a fake. */
 internal interface SilentOutput {
@@ -115,8 +121,9 @@ internal class OutputWarmUp(
 
 /**
  * Plays silence on a stream AudioTrack with the player's usage (media, music), fed by its own
- * thread, and holds a transient audio focus meanwhile when [takesFocus] says so; [onFocusLost]
- * runs (main thread) when another player, ours included, takes it.
+ * thread, and holds a transient audio focus meanwhile when [takesFocus] says so. When another
+ * player, ours included, takes the focus, it gives the focus back, keeps the silence running and
+ * tells [onFocusLost] (main thread).
  */
 internal class AudioTrackSilentOutput(
     context: Context,
@@ -202,8 +209,14 @@ internal class AudioTrackSilentOutput(
         abandonFocus()
     }
 
+    // On any loss, only the focus is given back: the silence keeps the output warm until the
+    // warm-up ends (the player plays, the finger leaves, or the maximum hold). Holding a focus we
+    // lost would make the system think we still want it back.
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        if (change < 0) onFocusLost()
+        if (change < 0) {
+            abandonFocus()
+            onFocusLost()
+        }
     }
 
     // The request object (Android 8+) is kept apart from the listener: AudioFocusRequest does not

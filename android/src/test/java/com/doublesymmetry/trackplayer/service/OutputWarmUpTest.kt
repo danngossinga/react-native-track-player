@@ -34,10 +34,15 @@ class OutputWarmUpTest {
 
     @Test
     fun aPressWarmsOnlyWhenThePlayerNeitherMeansToPlayNorPlays() {
-        assertTrue(outputWarmUpWanted(playWhenReady = false, playing = false))
-        assertFalse("loading or buffering to play", outputWarmUpWanted(playWhenReady = true, playing = false))
-        assertFalse(outputWarmUpWanted(playWhenReady = false, playing = true))
-        assertFalse(outputWarmUpWanted(playWhenReady = true, playing = true))
+        assertTrue(outputWarmUpWanted(playWhenReady = false, playing = false, settling = false))
+        assertTrue("paused on a loaded track", outputWarmUpWanted(playWhenReady = false, playing = false, settling = true))
+        assertFalse("loading or buffering to play", outputWarmUpWanted(playWhenReady = true, playing = false, settling = true))
+        assertTrue(
+            "play intent left after the queue ended",
+            outputWarmUpWanted(playWhenReady = true, playing = false, settling = false)
+        )
+        assertFalse(outputWarmUpWanted(playWhenReady = false, playing = true, settling = false))
+        assertFalse(outputWarmUpWanted(playWhenReady = true, playing = true, settling = false))
     }
 
     @Test

@@ -1453,7 +1453,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
 
     /// Time to first sound, step 5b: `warm` true while a finger is on a song (the app plays it on
     /// release), false when the finger left without playing. Warming starts silence on the output
-    /// (IOSOutputWarmUp) unless the player already plays; it ends by itself when the player plays
+    /// (IOSOutputWarmUp) unless the player plays or means to play (outputWarmUpWanted); it ends by itself when the player plays
     /// or after `outputWarmUpMaxMs`. Android: MusicModule.setOutputWarm.
     @objc(setOutputWarm:resolver:rejecter:)
     public func setOutputWarm(warm: Bool, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) {
@@ -1462,9 +1462,11 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
             guard let self else { return resolve(NSNull()) }
             if warm {
                 let backend = self.playbackBackendFacade?.currentBackend as? IOSPlaybackBackendRouting
+                let state = backend?.playbackState
                 let wanted = outputWarmUpWanted(
                     playWhenReady: backend?.publicPlayWhenReady ?? false,
-                    playing: backend?.playbackState == .playing
+                    playing: state == .playing,
+                    settling: state == .loading || state == .buffering || state == .ready
                 )
                 if wanted {
                     // Active first: the engine's output is the session's.
@@ -1474,9 +1476,10 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
                         self.configureAudioSession()
                     }
                 }
-            } else if self.outputWarmUp.isOn {
+            } else {
+                // Always, even when the warm-up already ended by itself: the session settles as
+                // it would without a warm-up (configureAudioSession keeps it as the player needs).
                 self.outputWarmUp.stop()
-                // Nothing to play: the session settles as it would without a warm-up.
                 self.configureAudioSession()
             }
             resolve(NSNull())

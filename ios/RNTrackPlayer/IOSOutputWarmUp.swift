@@ -16,8 +16,8 @@
 // - It starts even when another app plays (app owner, 2026-12-09): the session is activated as
 //   for playback, so a touch that turns into a scroll may pause the other app's audio, as on
 //   Android, where the warm-up takes the audio focus.
-// - It never runs while the app's player means to play (play intent or playing,
-//   outputWarmUpWanted): its output already runs or is about to. Same rule as Android, where the
+// - It never runs while the app's player means to play (play intent on a loading, buffering or
+//   ready track, or playing; outputWarmUpWanted): its output already runs or is about to. Same rule as Android, where the
 //   warm-up's focus would pause the player.
 // - It ends on stop() (the finger left without playing), when the player itself plays (its own
 //   output now runs; RNTrackPlayer.endOutputWarmUpIfPlaying, from both backends' state
@@ -38,10 +38,13 @@ import Foundation
 /// on for nothing.
 let outputWarmUpMaxDefaultMs = 10_000
 
-/// Whether a press may warm the output: not while the player means to play (`playWhenReady`) or
-/// plays, since its output already runs or is about to. Same rule as Android (outputWarmUpWanted).
-func outputWarmUpWanted(playWhenReady: Bool, playing: Bool) -> Bool {
-    !playWhenReady && !playing
+/// Whether a press may warm the output: not while the player plays, nor while it means to play
+/// (`playWhenReady`) a track it is still settling (`settling`: loading, buffering or ready), since
+/// its output already runs or is about to. A play intent left over after the queue ended, failed
+/// or stopped (`settling` false) does not count: nothing is about to play then. Same rule as
+/// Android (outputWarmUpWanted).
+func outputWarmUpWanted(playWhenReady: Bool, playing: Bool, settling: Bool) -> Bool {
+    !playing && !(playWhenReady && settling)
 }
 
 /// What keeps the output running. The real one plays silence through an AVAudioEngine; tests use
