@@ -12,6 +12,7 @@ import com.google.android.exoplayer2.ExoPlayer
 import com.google.android.exoplayer2.MediaItem
 import com.google.android.exoplayer2.MediaMetadata
 import com.google.android.exoplayer2.Player
+import com.google.android.exoplayer2.analytics.AnalyticsListener
 import com.google.android.exoplayer2.audio.AudioAttributes
 import com.google.android.exoplayer2.source.DefaultMediaSourceFactory
 import com.google.android.exoplayer2.upstream.DefaultDataSource
@@ -146,6 +147,25 @@ internal class AndroidCrossfadeEngine(
                     .build(),
                 handleAudioFocus
             )
+            // Time to first sound (DJE-268): on Android the first audible sample leaves about
+            // 120 ms after the "playing" state (emulator bench, 2026-12-09), so the bench times
+            // the real sound from ExoPlayer's own estimate. Two log lines per start at most; iOS
+            // logs the same marker at its first .playing (IOSCrossfadeEngine), where the sound
+            // follows within a few ms.
+            addAnalyticsListener(object : AnalyticsListener {
+                override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
+                    androidXfadeLog("audio_playout_start engine=$name startMs=$playoutStartSystemTimeMs")
+                }
+
+                override fun onAudioUnderrun(
+                    eventTime: AnalyticsListener.EventTime,
+                    bufferSize: Int,
+                    bufferSizeMs: Long,
+                    elapsedSinceLastFeedMs: Long
+                ) {
+                    androidXfadeLog("audio_underrun engine=$name bufferMs=$bufferSizeMs sinceFeedMs=$elapsedSinceLastFeedMs")
+                }
+            })
         }
 
     var state: AndroidCrossfadeEngineState = AndroidCrossfadeEngineState.IDLE

@@ -327,6 +327,10 @@ final class IOSCrossfadeEngine {
         startSettleObservation = nil
         player.automaticallyWaitsToMinimizeStalling = true
         IOSPlaybackLog.log("\(name) started, stall wait on")
+        // Time to first sound (DJE-268): the same marker as Android's audio_playout_start
+        // (AndroidCrossfadeEngine), in wall-clock ms. On iOS the sound follows the first .playing
+        // within a few ms, so this stands for the real sound.
+        IOSPlaybackLog.log("audio_playout_start engine=\(name) startMs=\(Int64(Date().timeIntervalSince1970 * 1000))")
     }
 
     func pause() {
