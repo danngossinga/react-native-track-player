@@ -33,6 +33,7 @@
 - (void)pause:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)stop:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)setPlayWhenReady:(BOOL)playWhenReady resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
+- (void)setOutputWarm:(BOOL)warm resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)getPlayWhenReady:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)retry:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)seekTo:(double)time resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
@@ -167,6 +168,11 @@
 - (void)setPlayWhenReady:(BOOL)playWhenReady resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
   [self setPlayWhenReady:playWhenReady resolver:resolve rejecter:reject];
+}
+
+- (void)setOutputWarm:(BOOL)warm resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+{
+  [self setOutputWarm:warm resolver:resolve rejecter:reject];
 }
 
 - (void)getPlayWhenReady:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject

@@ -724,6 +724,19 @@ class MusicModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaM
     }
     }
 
+    /**
+     * Time to first sound, step 5b: keeps the output warm while a finger is on a song
+     * (MusicService.setOutputWarm). iOS: RNTrackPlayer.setOutputWarm.
+     */
+    @ReactMethod
+    fun setOutputWarm(warm: Boolean, callback: Promise) {
+        scope.launch {
+        if (verifyServiceBoundOrReject(callback)) return@launch
+
+        completeCommand(callback) { musicService.setOutputWarm(warm) }
+    }
+    }
+
     @ReactMethod
     fun getPlayWhenReady(callback: Promise) {
         scope.launch {

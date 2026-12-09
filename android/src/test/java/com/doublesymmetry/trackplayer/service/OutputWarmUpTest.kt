@@ -1,0 +1,107 @@
+package com.doublesymmetry.trackplayer.service
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+// Output warm-up (time to first sound, step 5b): silence on the output while a finger is on a
+// song, on until stop(), the player's own start (MusicService stops it), or the maximum hold.
+// iOS: OutputWarmUpTests (same cases).
+class OutputWarmUpTest {
+    private class FakeOutput : SilentOutput {
+        var starts = 0
+        var stops = 0
+        var refuses = false
+        override fun start(): Boolean {
+            if (refuses) return false
+            starts += 1
+            return true
+        }
+        override fun stop() { stops += 1 }
+    }
+
+    /** A scheduler the test runs by hand: the latest action still armed, with its delay. */
+    private class ManualScheduler {
+        var pending: Pair<Long, () -> Unit>? = null
+        val scheduler: WarmUpScheduler = { delayMs, action ->
+            val entry = delayMs to action
+            pending = entry
+            ({ if (pending === entry) pending = null })
+        }
+        fun fire() { pending?.also { pending = null }?.second?.invoke() }
+    }
+
+    @Test
+    fun startsOnceAndStopsOnce() {
+        val output = FakeOutput()
+        val warmUp = OutputWarmUp(output, ManualScheduler().scheduler)
+        assertTrue(warmUp.start(60_000))
+        assertTrue("a second press keeps it on", warmUp.start(60_000))
+        assertTrue(warmUp.isOn)
+        assertEquals(1, output.starts)
+        warmUp.stop()
+        warmUp.stop()
+        assertFalse(warmUp.isOn)
+        assertEquals(1, output.stops)
+    }
+
+    @Test
+    fun anOutputThatCannotStartLeavesItOff() {
+        val output = FakeOutput().apply { refuses = true }
+        val warmUp = OutputWarmUp(output, ManualScheduler().scheduler)
+        assertFalse(warmUp.start(60_000))
+        assertFalse(warmUp.isOn)
+        warmUp.stop()
+        assertEquals(0, output.stops)
+    }
+
+    @Test
+    fun theMaximumHoldEndsItAndTellsTheService() {
+        val output = FakeOutput()
+        val clock = ManualScheduler()
+        var expired = 0
+        val warmUp = OutputWarmUp(output, clock.scheduler) { expired += 1 }
+        warmUp.start(20)
+        assertEquals(20L, clock.pending?.first)
+        clock.fire()
+        assertFalse(warmUp.isOn)
+        assertEquals(1, output.stops)
+        assertEquals(1, expired)
+    }
+
+    @Test
+    fun aStopBeforeTheMaximumHoldCancelsTheExpiry() {
+        val output = FakeOutput()
+        val clock = ManualScheduler()
+        var expired = 0
+        val warmUp = OutputWarmUp(output, clock.scheduler) { expired += 1 }
+        warmUp.start(50)
+        warmUp.stop()
+        assertEquals(null, clock.pending)
+        assertEquals(0, expired)
+        assertEquals(1, output.stops)
+    }
+
+    @Test
+    fun aNewPressPushesTheMaximumHoldBack() {
+        val output = FakeOutput()
+        val clock = ManualScheduler()
+        val warmUp = OutputWarmUp(output, clock.scheduler)
+        warmUp.start(100)
+        warmUp.start(60_000)
+        assertEquals("only the newest hold is armed", 60_000L, clock.pending?.first)
+        assertTrue(warmUp.isOn)
+        warmUp.stop()
+    }
+
+    @Test
+    fun itsOptionKeepsTheDefaultUntilTheAppGivesAValidValue() {
+        val setting = TimeoutSetting(DEFAULT_OUTPUT_WARM_UP_MAX_MS)
+        assertEquals(10_000L, setting.milliseconds)
+        assertTrue(setting.apply(4_000.0))
+        assertEquals(4_000L, setting.milliseconds)
+        assertFalse(setting.apply(0.0))
+        assertEquals(4_000L, setting.milliseconds)
+    }
+}

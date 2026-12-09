@@ -131,6 +131,12 @@ export interface PlayerOptions {
    */
   playStartTimeoutMs?: number;
   /**
+   * iOS and Android: the longest, in milliseconds, the output stays warm after
+   * `setOutputWarm(true)` when nobody ends it (no play, no `setOutputWarm(false)`). Defaults to
+   * 10000. Same bounds and rules as `prepareTimeoutMs`.
+   */
+  outputWarmUpMaxMs?: number;
+  /**
    * Standard backend (iOS and Android): how long, in milliseconds, a track restored by a backend
    * switch may take to be ready. Defaults to 5000. Same bounds and rules as `prepareTimeoutMs`.
    */

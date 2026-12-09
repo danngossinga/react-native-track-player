@@ -86,6 +86,19 @@ class MusicService : HeadlessJsTaskService() {
     private val playStartTimeout = TimeoutSetting(DEFAULT_PLAY_START_TIMEOUT_MS)
     /** The standard backend's wait for a seek (`standardSeekTimeoutMs`), read at every seek. */
     private val standardSeekTimeout = TimeoutSetting(DEFAULT_STANDARD_SEEK_TIMEOUT_MS)
+    /** The longest the output stays warm when nobody stops it (`outputWarmUpMaxMs`). */
+    private val outputWarmUpMaxHold = TimeoutSetting(DEFAULT_OUTPUT_WARM_UP_MAX_MS)
+    /**
+     * Silence on the output while a finger is on a song (time to first sound, step 5b;
+     * OutputWarmUp). Created at first use: an app that never warms never opens its track. It takes
+     * the audio focus only when the player handles it (`autoHandleInterruptions`), as playing does.
+     */
+    private val outputWarmUp by lazy {
+        OutputWarmUp(
+            AudioTrackSilentOutput(this) { orchestratorHandlesAudioFocus },
+            OutputWarmUp.mainScheduler()
+        )
+    }
     private var latestNotificationConfig: NotificationConfig? = null
     private var latestOrchestratedMediaSurfaceConfig: AndroidOrchestratedMediaSurfaceConfig? = null
     private var automaticallyUpdateNotificationMetadata = true
@@ -622,7 +635,7 @@ class MusicService : HeadlessJsTaskService() {
 
     /**
      * Takes the valid timeouts (`prepareTimeoutMs`, `playStartTimeoutMs`, `standardReadyTimeoutMs`,
-     * `standardSeekTimeoutMs`) from setup or update options; any other value is ignored, and one
+     * `standardSeekTimeoutMs`, `outputWarmUpMaxMs`) from setup or update options; any other value is ignored, and one
      * left out keeps its current value.
      */
     private fun applyTimeouts(options: Bundle?) {
@@ -630,6 +643,7 @@ class MusicService : HeadlessJsTaskService() {
         applyTimeout(options, PLAY_START_TIMEOUT_KEY, playStartTimeout)
         applyTimeout(options, STANDARD_READY_TIMEOUT_KEY, standardReadyTimeout)
         applyTimeout(options, STANDARD_SEEK_TIMEOUT_KEY, standardSeekTimeout)
+        applyTimeout(options, OUTPUT_WARM_UP_MAX_KEY, outputWarmUpMaxHold)
     }
 
     private fun applyTimeout(options: Bundle?, key: String, setting: TimeoutSetting) {
@@ -948,6 +962,22 @@ class MusicService : HeadlessJsTaskService() {
     }
 
     @MainThread
+    /**
+     * Time to first sound, step 5b: [warm] true while a finger is on a song (the app plays it on
+     * release), false when the finger left without playing. Warming starts silence on the output
+     * ([OutputWarmUp]) unless the player already plays; it ends by itself when the player plays
+     * (see [emit]) or after `outputWarmUpMaxMs`. iOS: RNTrackPlayer.setOutputWarm.
+     */
+    @MainThread
+    suspend fun setOutputWarm(warm: Boolean) {
+        if (!warm) {
+            outputWarmUp.stop()
+            return
+        }
+        val playing = runCatching { getPlaybackBackendReadSnapshot().playbackState }.getOrNull() == AudioPlayerState.PLAYING
+        if (!playing) outputWarmUp.start(outputWarmUpMaxHold.milliseconds)
+    }
+
     suspend fun setPlayWhenReady(value: Boolean) {
         withActivePlaybackBackend { backend ->
             if (value) backend.play() else backend.pause()
@@ -1552,6 +1582,11 @@ class MusicService : HeadlessJsTaskService() {
 
     @MainThread
     private fun emit(event: String, data: Bundle? = null) {
+        // Output warm-up (step 5b): it ends once the player itself plays, whose output now runs.
+        // Every state publication passes here.
+        if (event == MusicEvents.PLAYBACK_STATE && data?.getString(STATE_KEY) == com.doublesymmetry.trackplayer.model.State.Playing.state) {
+            outputWarmUp.stop("player_playing")
+        }
         val intent = Intent(MusicEvents.EVENT_INTENT).apply {
             putExtra("event", event)
             data?.let { putExtra("data", it) }
@@ -1605,6 +1640,7 @@ class MusicService : HeadlessJsTaskService() {
     @MainThread
     override fun onDestroy() {
         super.onDestroy()
+        outputWarmUp.stop("service_destroyed")
         allPlayers().forEach { it.destroy() }
         playbackOrchestrator?.release()
         playbackOrchestrator = null

@@ -349,6 +349,18 @@ export async function setPlayWhenReady(
 }
 
 /**
+ * Keeps the audio output ready while a finger is on a song (time to first sound): `true` on
+ * press-in, `false` when the finger leaves without playing. Warming plays silence on the output
+ * so the first sound does not wait for the output to start (iOS about 90 ms, Android about
+ * 40 ms on the bench). It activates the audio session (iOS) or takes the audio focus (Android)
+ * as playing would, so another app's audio may pause. It ends by itself when the player plays,
+ * or after `outputWarmUpMaxMs` (setupPlayer/updateOptions, default 10 s). Does nothing on web.
+ */
+export async function setOutputWarm(warm: boolean): Promise<void> {
+  return TrackPlayer.setOutputWarm(warm);
+}
+
+/**
  * Gets whether the player will play automatically when it is ready to do so.
  */
 export async function getPlayWhenReady(): Promise<boolean> {

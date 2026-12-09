@@ -60,6 +60,17 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     private let playStartTimeout = TimeoutSetting(optionKey: "playStartTimeoutMs", defaultMs: playStartTimeoutDefaultMs)
     private let standardReadyTimeout = TimeoutSetting(optionKey: "standardReadyTimeoutMs", defaultMs: standardReadyTimeoutDefaultMs)
     private let standardSeekTimeout = TimeoutSetting(optionKey: "standardSeekTimeoutMs", defaultMs: standardSeekTimeoutDefaultMs)
+    /// The longest the output stays warm when nobody stops it (`outputWarmUpMaxMs`).
+    private let outputWarmUpMaxHold = TimeoutSetting(optionKey: "outputWarmUpMaxMs", defaultMs: outputWarmUpMaxDefaultMs)
+    /// Silence on the output while a finger is on a song (time to first sound, step 5b;
+    /// IOSOutputWarmUp). Created at first use: an app that never warms never builds its engine.
+    private lazy var outputWarmUp: IOSOutputWarmUp = {
+        let log: (String) -> Void = { IOSPlaybackLog.log($0) }
+        let warmUp = IOSOutputWarmUp(output: IOSSilentEngineOutput(log: log), log: log)
+        // The maximum hold ended it: the session settles as it would without a warm-up.
+        warmUp.onExpired = { [weak self] in self?.configureAudioSession() }
+        return warmUp
+    }()
     /// How much audio the crossfade engines wait for before starting a track (`playBuffer`, setup only).
     private let playBuffer = PlayBufferSetting()
     private let playbackBackendAuthority = PlaybackBackendAuthority()
@@ -867,6 +878,16 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
 
 
     private func configureAudioSession() {
+        // Output warm-up (step 5b): the session stays active for it while it runs; it ends once
+        // the player itself plays, whose output now runs. Every state publication lands here.
+        if outputWarmUp.isOn {
+            if (playbackBackendFacade?.currentBackend as? IOSPlaybackBackendRouting)?.playbackState == .playing {
+                outputWarmUp.stop(reason: "player_playing")
+            } else {
+                activateAudioSessionForPlayback()
+                return
+            }
+        }
         if useOrchestratedCrossfade {
             if playbackOrchestrator.currentIndex < 0 {
                 try? audioSessionController.deactivateSession()
@@ -997,7 +1018,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     /// Takes the valid timeouts (`prepareTimeoutMs`, `playStartTimeoutMs`, `standardReadyTimeoutMs`,
     /// `standardSeekTimeoutMs`) from setup or update options; any other value is ignored.
     private func applyTimeouts(_ options: [String: Any]) {
-        for setting in [prepareTimeout, playStartTimeout, standardReadyTimeout, standardSeekTimeout] {
+        for setting in [prepareTimeout, playStartTimeout, standardReadyTimeout, standardSeekTimeout, outputWarmUpMaxHold] {
             switch setting.apply(options) {
             case true?: IOSPlaybackLog.log("\(setting.optionKey) set to \(setting.milliseconds)ms")
             case false?: IOSPlaybackLog.log("\(setting.optionKey) ignored, kept \(setting.milliseconds)ms")
@@ -1427,6 +1448,31 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
             case .failure(let error):
                 reject("playback_failed", "Unable to update playWhenReady.", error)
             }
+        }
+    }
+
+    /// Time to first sound, step 5b: `warm` true while a finger is on a song (the app plays it on
+    /// release), false when the finger left without playing. Warming starts silence on the output
+    /// (IOSOutputWarmUp) unless the player already plays; it ends by itself when the player plays
+    /// or after `outputWarmUpMaxMs`. Android: MusicModule.setOutputWarm.
+    @objc(setOutputWarm:resolver:rejecter:)
+    public func setOutputWarm(warm: Bool, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) {
+        if (rejectWhenNotInitialized(reject: reject)) { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return resolve(NSNull()) }
+            if warm {
+                let playing = (self.playbackBackendFacade?.currentBackend as? IOSPlaybackBackendRouting)?.playbackState == .playing
+                if !playing {
+                    // Active first: the engine's output is the session's.
+                    self.activateAudioSessionForPlayback()
+                    self.outputWarmUp.start(maxHoldMs: self.outputWarmUpMaxHold.milliseconds)
+                }
+            } else if self.outputWarmUp.isOn {
+                self.outputWarmUp.stop()
+                // Nothing to play: the session settles as it would without a warm-up.
+                self.configureAudioSession()
+            }
+            resolve(NSNull())
         }
     }
 

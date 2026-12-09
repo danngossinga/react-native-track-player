@@ -1805,3 +1805,91 @@ private final class TransactionBarrier {
         lock.unlock()
     }
 }
+
+// Output warm-up (time to first sound, step 5b): silence on the output while a finger is on a
+// song, on until stop(), the player's own start (the module stops it), or the maximum hold.
+// Android: OutputWarmUpTest (same cases).
+final class OutputWarmUpTests: XCTestCase {
+    private final class FakeOutput: IOSSilentOutput {
+        var starts = 0
+        var stops = 0
+        var refuses = false
+        func start() -> Bool {
+            if refuses { return false }
+            starts += 1
+            return true
+        }
+        func stop() { stops += 1 }
+    }
+
+    func testStartsOnceAndStopsOnce() {
+        let output = FakeOutput()
+        let warmUp = IOSOutputWarmUp(output: output)
+        XCTAssertTrue(warmUp.start(maxHoldMs: 60_000))
+        XCTAssertTrue(warmUp.start(maxHoldMs: 60_000), "a second press keeps it on")
+        XCTAssertTrue(warmUp.isOn)
+        XCTAssertEqual(output.starts, 1)
+        warmUp.stop()
+        warmUp.stop()
+        XCTAssertFalse(warmUp.isOn)
+        XCTAssertEqual(output.stops, 1)
+    }
+
+    func testAnOutputThatCannotStartLeavesItOff() {
+        let output = FakeOutput()
+        output.refuses = true
+        let warmUp = IOSOutputWarmUp(output: output)
+        XCTAssertFalse(warmUp.start(maxHoldMs: 60_000))
+        XCTAssertFalse(warmUp.isOn)
+        warmUp.stop()
+        XCTAssertEqual(output.stops, 0)
+    }
+
+    func testTheMaximumHoldEndsItAndTellsTheModule() {
+        let output = FakeOutput()
+        let queue = DispatchQueue(label: "output-warm-up-test")
+        let warmUp = IOSOutputWarmUp(output: output, expiryQueue: queue)
+        let expired = expectation(description: "expired")
+        warmUp.onExpired = { expired.fulfill() }
+        warmUp.start(maxHoldMs: 20)
+        wait(for: [expired], timeout: 5)
+        XCTAssertFalse(warmUp.isOn)
+        XCTAssertEqual(output.stops, 1)
+    }
+
+    func testAStopBeforeTheMaximumHoldCancelsTheExpiry() {
+        let output = FakeOutput()
+        let queue = DispatchQueue(label: "output-warm-up-test")
+        let warmUp = IOSOutputWarmUp(output: output, expiryQueue: queue)
+        let expired = expectation(description: "never expired")
+        expired.isInverted = true
+        warmUp.onExpired = { expired.fulfill() }
+        warmUp.start(maxHoldMs: 50)
+        warmUp.stop()
+        wait(for: [expired], timeout: 0.3)
+        XCTAssertEqual(output.stops, 1)
+    }
+
+    func testANewPressPushesTheMaximumHoldBack() {
+        let output = FakeOutput()
+        let queue = DispatchQueue(label: "output-warm-up-test")
+        let warmUp = IOSOutputWarmUp(output: output, expiryQueue: queue)
+        warmUp.start(maxHoldMs: 100)
+        // Re-armed far away: the first expiry no longer ends it.
+        warmUp.start(maxHoldMs: 60_000)
+        let settled = expectation(description: "past the first hold")
+        queue.asyncAfter(deadline: .now() + .milliseconds(300)) { settled.fulfill() }
+        wait(for: [settled], timeout: 5)
+        XCTAssertTrue(warmUp.isOn)
+        warmUp.stop()
+    }
+
+    func testItsOptionKeepsTheDefaultUntilTheAppGivesAValidValue() {
+        let setting = TimeoutSetting(optionKey: "outputWarmUpMaxMs", defaultMs: outputWarmUpMaxDefaultMs)
+        XCTAssertEqual(setting.milliseconds, 10_000)
+        XCTAssertEqual(setting.apply(["outputWarmUpMaxMs": NSNumber(value: 4_000)]), true)
+        XCTAssertEqual(setting.milliseconds, 4_000)
+        XCTAssertEqual(setting.apply(["outputWarmUpMaxMs": NSNumber(value: 0)]), false)
+        XCTAssertEqual(setting.milliseconds, 4_000)
+    }
+}
