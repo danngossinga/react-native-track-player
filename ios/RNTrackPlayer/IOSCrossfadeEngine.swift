@@ -329,7 +329,8 @@ final class IOSCrossfadeEngine {
         IOSPlaybackLog.log("\(name) started, stall wait on")
         // Time to first sound (DJE-268): the same marker as Android's audio_playout_start
         // (AndroidCrossfadeEngine), in wall-clock ms. On iOS the sound follows the first .playing
-        // within a few ms, so this stands for the real sound.
+        // within a few ms, so this stands for the real sound. It is taken on main after the KVO
+        // .playing, so it includes that hop; Android's is ExoPlayer's own playout estimate.
         IOSPlaybackLog.log("audio_playout_start engine=\(name) startMs=\(Int64(Date().timeIntervalSince1970 * 1000))")
     }
 

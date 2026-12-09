@@ -787,42 +787,51 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         )
     }
 
+    /// The app's own category, then active. Category first (Apple's order): while the output
+    /// warm-up holds an active session that mixes with other apps, this switch is what pauses the
+    /// other app as playing always did, and the session never plays our track while still mixing.
     private func activateAudioSessionForPlayback() {
-        try? audioSessionController.activateSession()
-        if #available(iOS 11.0, *) {
-            try? AVAudioSession.sharedInstance().setCategory(
-                sessionCategory,
-                mode: sessionCategoryMode,
-                policy: sessionCategoryPolicy,
-                options: sessionCategoryOptions
-            )
-        } else {
-            try? AVAudioSession.sharedInstance().setCategory(
-                sessionCategory,
-                mode: sessionCategoryMode,
-                options: sessionCategoryOptions
-            )
+        setSessionCategory(options: sessionCategoryOptions, purpose: "playback")
+        do { try audioSessionController.activateSession() } catch {
+            IOSPlaybackLog.log("audio_session activate failed purpose=playback error=\(error)")
         }
     }
 
     /// Output warm-up (step 5b): the session for the silence alone mixes with other apps, so a
     /// press that turns into a scroll does not pause another app's audio. Same as Android, where
-    /// the app's player takes no audio focus (no autoHandleInterruptions) and the warm-up none
-    /// either. The player's own start (activateAudioSessionForPlayback, at play) sets the app's
-    /// category back, which pauses the other app as playing always did.
+    /// the warm-up takes an audio focus only when the player handles interruptions
+    /// (`autoHandleInterruptions`): with that option both platforms pause the other app on
+    /// press-in, without it (Djeeloo) neither does. The player's start sets the app's category
+    /// back (configureAudioSession picks it as soon as the player means to play).
+    /// Runs on the warm-up's queue: the session settings it reads are written once in setupPlayer,
+    /// before any press can reach here.
     private func activateAudioSessionForWarmUp() {
-        let options = sessionCategoryOptions.union(.mixWithOthers)
-        if #available(iOS 11.0, *) {
-            try? AVAudioSession.sharedInstance().setCategory(
-                sessionCategory,
-                mode: sessionCategoryMode,
-                policy: sessionCategoryPolicy,
-                options: options
-            )
-        } else {
-            try? AVAudioSession.sharedInstance().setCategory(sessionCategory, mode: sessionCategoryMode, options: options)
+        let options = shouldResumePlaybackAfterInterruptionEnds
+            ? sessionCategoryOptions
+            : sessionCategoryOptions.union(.mixWithOthers)
+        setSessionCategory(options: options, purpose: "warm_up")
+        do { try audioSessionController.activateSession() } catch {
+            IOSPlaybackLog.log("audio_session activate failed purpose=warm_up error=\(error)")
         }
-        try? audioSessionController.activateSession()
+    }
+
+    /// Sets the app's category with `options`. A failure is logged, never silent: a category that
+    /// rejects an option (for example `.mixWithOthers` on soloAmbient) keeps the previous one.
+    private func setSessionCategory(options: AVAudioSession.CategoryOptions, purpose: String) {
+        do {
+            if #available(iOS 11.0, *) {
+                try AVAudioSession.sharedInstance().setCategory(
+                    sessionCategory,
+                    mode: sessionCategoryMode,
+                    policy: sessionCategoryPolicy,
+                    options: options
+                )
+            } else {
+                try AVAudioSession.sharedInstance().setCategory(sessionCategory, mode: sessionCategoryMode, options: options)
+            }
+        } catch {
+            IOSPlaybackLog.log("audio_session category failed purpose=\(purpose) error=\(error)")
+        }
     }
 
     @objc(setupPlayer:resolver:rejecter:)
@@ -904,37 +913,37 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
 
 
     private func configureAudioSession() {
+        let hasItem: Bool
+        let playIntent: Bool
+        if useOrchestratedCrossfade {
+            hasItem = playbackOrchestrator.currentIndex >= 0
+            playIntent = playbackOrchestrator.playWhenReady
+        } else {
+            let routedBackend = playbackBackendFacade?.currentBackend as? IOSPlaybackBackendRouting
+            hasItem = routedBackend?.kind == .standard
+                ? (routedBackend!.currentIndex >= 0)
+                : (player.currentItem != nil)
+            playIntent = routedBackend?.publicPlayWhenReady ?? player.playWhenReady
+        }
+        // activate the audio session when there is an item to be played
+        // and the player has been configured to start when it is ready loading.
+        // First, even while the output warm-up holds the session: the player's own sound never
+        // plays in the warm-up's mixing session.
+        if hasItem && playIntent {
+            activateAudioSessionForPlayback()
+            return
+        }
         // Output warm-up (step 5b): the session stays active for it while it runs (it ends once
         // the player plays: endOutputWarmUpIfPlaying). Held already while its start is queued.
         if outputWarmUp.isHeld {
             activateAudioSessionForWarmUp()
             return
         }
-        if useOrchestratedCrossfade {
-            if playbackOrchestrator.currentIndex < 0 {
-                try? audioSessionController.deactivateSession()
-                return
-            }
-            if playbackOrchestrator.playWhenReady {
-                activateAudioSessionForPlayback()
-            }
-            return
-        }
-
-        let routedBackend = playbackBackendFacade?.currentBackend as? IOSPlaybackBackendRouting
-        let hasLogicalCurrentItem = routedBackend?.kind == .standard
-            ? (routedBackend!.currentIndex >= 0)
-            : (player.currentItem != nil)
-        if !hasLogicalCurrentItem {
+        if !hasItem {
             try? audioSessionController.deactivateSession()
-            return
         }
-        
-        // activate the audio session when there is an item to be played
-        // and the player has been configured to start when it is ready loading:
-        if (routedBackend?.publicPlayWhenReady ?? player.playWhenReady) {
-            activateAudioSessionForPlayback()
-        }
+        // An item without play intent keeps the session as it is. After a press that turned into
+        // a scroll, that is the warm-up's mixing session: it pauses nobody and plays nothing.
     }
 
     @objc(isServiceRunning:rejecter:)
@@ -1497,7 +1506,12 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
                     // the engine's output is the session's.
                     self.outputWarmUp.request(
                         maxHoldMs: self.outputWarmUpMaxHold.milliseconds,
-                        beforeStart: { [weak self] in self?.activateAudioSessionForWarmUp() },
+                        beforeStart: { [weak self] in
+                            self?.activateAudioSessionForWarmUp()
+                            // A short tap's play can set the app's category on main before this
+                            // queued start runs; settle again on main, where play intent is read.
+                            DispatchQueue.main.async { self?.configureAudioSessionIfPlayIntent() }
+                        },
                         // Nothing runs: the session settles as it would without a warm-up.
                         onFailed: { [weak self] in DispatchQueue.main.async { self?.configureAudioSession() } }
                     )
@@ -1923,7 +1937,22 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     /// MusicService.emit for either backend.
     private func endOutputWarmUpIfPlaying() {
         // Queued after any start still pending, so a start never outlives the player's first play.
-        outputWarmUp.release(reason: "player_playing")
+        // Then settled on main, as for every other release: playing, so the app's category.
+        outputWarmUp.release(reason: "player_playing") { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, !self.outputWarmUp.isHeld else { return }
+                self.configureAudioSession()
+            }
+        }
+    }
+
+    /// Settles the session only when the player means to play (see the warm-up's beforeStart).
+    private func configureAudioSessionIfPlayIntent() {
+        let routedBackend = playbackBackendFacade?.currentBackend as? IOSPlaybackBackendRouting
+        let playIntent = useOrchestratedCrossfade
+            ? playbackOrchestrator.playWhenReady
+            : (routedBackend?.publicPlayWhenReady ?? player.playWhenReady)
+        if playIntent { configureAudioSession() }
     }
 
     // MARK: - QueuedAudioPlayer Event Handlers

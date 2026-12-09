@@ -23,7 +23,8 @@ import android.os.Handler
 //   `autoHandleInterruptions`, which Djeeloo does not set), so then another app's audio pauses
 //   on press-in, and resumes when the finger leaves without playing (the focus is given back).
 //   Without it (Djeeloo), another app keeps playing during the press, as on iOS, whose warm-up
-//   session mixes with other apps (app owner, 2026-12-09: warm even when another app plays).
+//   session then mixes with other apps; with it, iOS does not mix either, so both pause the
+//   other app on press-in (app owner, 2026-12-09: warm even when another app plays).
 //   Transient, not permanent: an app that loses a permanent focus stops for good, ours included.
 // - It never runs while the app's player means to play (play intent on a loading, buffering or
 //   ready track, or playing; [outputWarmUpWanted]): its focus would pause the player. When the

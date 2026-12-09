@@ -149,9 +149,11 @@ internal class AndroidCrossfadeEngine(
             )
             // Time to first sound (DJE-268): on Android the first audible sample leaves about
             // 120 ms after the "playing" state (emulator bench, 2026-12-09), so the bench times
-            // the real sound from ExoPlayer's own estimate. Two log lines per start at most; iOS
+            // the real sound from ExoPlayer's own estimate (which can lie a few ms in the future). One
+            // line per start, resume or seek, plus one per underrun (more on a bad network). iOS
             // logs the same marker at its first .playing (IOSCrossfadeEngine), where the sound
-            // follows within a few ms.
+            // follows within a few ms. Ping-pong engines only, on both platforms: the standard
+            // backend has no marker on either.
             addAnalyticsListener(object : AnalyticsListener {
                 override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
                     androidXfadeLog("audio_playout_start engine=$name startMs=$playoutStartSystemTimeMs")

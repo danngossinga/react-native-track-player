@@ -352,9 +352,10 @@ export async function setPlayWhenReady(
  * Keeps the audio output ready while a finger is on a song (time to first sound): `true` on
  * press-in, `false` when the finger leaves without playing. Warming plays silence on the output
  * so the first sound does not wait for the output to start (iOS about 90 ms, Android about
- * 40 ms on the bench). Another app's audio keeps playing during the press: iOS activates a session
- * that mixes with other apps; Android takes a transient audio focus only with
- * `autoHandleInterruptions`, as its player does. It is skipped while the player plays or
+ * 40 ms on the bench). Without `autoHandleInterruptions`, another app's audio keeps playing during
+ * the press on both platforms (iOS activates a session that mixes with other apps, Android takes
+ * no audio focus); with it, both pause the other app on press-in (Android takes a transient
+ * focus, iOS does not mix). Playing restores the app's usual session on both. It is skipped while the player plays or
  * means to play a track it is loading, buffering or holding ready. It ends by itself when the
  * player plays, or after `outputWarmUpMaxMs` (setupPlayer/updateOptions, default 10 s). Does
  * nothing on web.
