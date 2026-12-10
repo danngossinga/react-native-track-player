@@ -1,8 +1,10 @@
 // Android starts an adaptive track on its lightest quality like AVPlayer (LightStart.kt). These
-// tests pin the two parts that run without a device: the first estimate is below any quality, and
-// the singleton slot of ExoPlayer's meter is found by type and set, which the standard mode needs.
+// tests pin the parts that run without a device: the first estimate is below any quality, the
+// audio qualities may adapt as one group, and the singleton slot of ExoPlayer's meter is found
+// by type and set, which the standard mode needs.
 package com.doublesymmetry.trackplayer.service
 
+import com.google.android.exoplayer2.trackselection.DefaultTrackSelector
 import com.google.android.exoplayer2.upstream.DefaultBandwidthMeter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -32,6 +34,23 @@ class LightStartTest {
     fun startsBelowTheLightestDjeelooQuality() {
         // Media's lightest rendition is 96 kbit/s (R-MED-345); any estimate under it picks it.
         assertTrue(LightStart.INITIAL_BITRATE_ESTIMATE < 96_000L)
+    }
+
+    @Test
+    fun letsQualitiesWithoutChannelsOrSampleRateAdapt() {
+        // Media's master gives neither, so without these ExoPlayer makes each quality a fixed
+        // selection and takes 192k (ExoPlayer 2.19.0 AudioTrackInfo.isCompatibleForAdaptationWith).
+        @Suppress("DEPRECATION") // the context-free default is enough to check the two flags
+        val base = DefaultTrackSelector.Parameters.DEFAULT_WITHOUT_CONTEXT
+        assertFalse(base.allowAudioMixedChannelCountAdaptiveness)
+        assertFalse(base.allowAudioMixedSampleRateAdaptiveness)
+        val adapted = LightStart.adaptiveAudio(base)
+        assertTrue(adapted.allowAudioMixedChannelCountAdaptiveness)
+        assertTrue(adapted.allowAudioMixedSampleRateAdaptiveness)
+        // Nothing else moves: no forced bitrate, mime types still must match.
+        assertFalse(adapted.forceLowestBitrate)
+        assertFalse(adapted.forceHighestSupportedBitrate)
+        assertEquals(base.allowAudioMixedMimeTypeAdaptiveness, adapted.allowAudioMixedMimeTypeAdaptiveness)
     }
 
     @Test

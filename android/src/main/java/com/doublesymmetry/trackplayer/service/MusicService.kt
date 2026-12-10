@@ -18,6 +18,7 @@ import androidx.core.app.NotificationCompat.PRIORITY_LOW
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import com.doublesymmetry.kotlinaudio.models.*
 import com.doublesymmetry.kotlinaudio.models.NotificationButton.*
+import com.doublesymmetry.kotlinaudio.players.KotlinAudioExoPlayerAccess
 import com.doublesymmetry.kotlinaudio.players.QueuedAudioPlayer
 import com.doublesymmetry.trackplayer.R as TrackPlayerR
 import com.doublesymmetry.trackplayer.extensions.NumberExt.Companion.toMilliseconds
@@ -633,7 +634,10 @@ class MusicService : HeadlessJsTaskService() {
         LightStart.bandwidthMeter(this)
 
         standardPlayerFactory = {
-            QueuedAudioPlayer(this@MusicService, playerConfig, bufferConfig, cacheConfig)
+            QueuedAudioPlayer(this@MusicService, playerConfig, bufferConfig, cacheConfig).also {
+                // Light start: the three qualities adapt as one group (LightStart.kt).
+                LightStart.applyTo(KotlinAudioExoPlayerAccess.exoPlayerOf(it))
+            }
         }
         orchestratorAudioContentType = playerConfig.audioContentType.toExoAudioContentType()
         orchestratorHandlesAudioFocus = handleAudioFocus

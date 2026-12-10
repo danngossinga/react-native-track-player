@@ -9,3 +9,9 @@
 -keepclassmembers class com.doublesymmetry.kotlinaudio.players.BaseAudioPlayer {
     private android.support.v4.media.session.MediaSessionCompat mediaSession;
 }
+
+# Light start (LightStart.kt): the standard mode's ExoPlayer reads DefaultBandwidthMeter's
+# singleton, which RNTP fills by reflection (found by type). Keep that static field.
+-keepclassmembers class com.google.android.exoplayer2.upstream.DefaultBandwidthMeter {
+    private static com.google.android.exoplayer2.upstream.DefaultBandwidthMeter *;
+}

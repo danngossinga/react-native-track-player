@@ -138,6 +138,7 @@ internal class AndroidCrossfadeEngine(
         .setLoadControl(crossfadeLoadControl(playBufferMs))
         // Light start like AVPlayer: lowest quality first, then climb (LightStart.kt).
         .setBandwidthMeter(LightStart.bandwidthMeter(context))
+        .setTrackSelector(LightStart.trackSelector(context))
         .build()
         .apply {
             volume = 0f
