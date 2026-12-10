@@ -13,5 +13,5 @@
 # Light start (LightStart.kt): the standard mode's ExoPlayer reads DefaultBandwidthMeter's
 # singleton, which RNTP fills by reflection (found by type). Keep that static field.
 -keepclassmembers class com.google.android.exoplayer2.upstream.DefaultBandwidthMeter {
-    private static com.google.android.exoplayer2.upstream.DefaultBandwidthMeter *;
+    static com.google.android.exoplayer2.upstream.DefaultBandwidthMeter *;
 }

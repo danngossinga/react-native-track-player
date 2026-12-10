@@ -40,11 +40,12 @@ class LightStartTest {
     fun letsQualitiesWithoutChannelsOrSampleRateAdapt() {
         // Media's master gives neither, so without these ExoPlayer makes each quality a fixed
         // selection and takes 192k (ExoPlayer 2.19.0 AudioTrackInfo.isCompatibleForAdaptationWith).
-        @Suppress("DEPRECATION") // the context-free default is enough to check the two flags
-        val base = DefaultTrackSelector.Parameters.DEFAULT_WITHOUT_CONTEXT
+        @Suppress("DEPRECATION") // the context-free builder is enough to check the flags on the JVM
+        val base = DefaultTrackSelector.Parameters.Builder().build()
         assertFalse(base.allowAudioMixedChannelCountAdaptiveness)
         assertFalse(base.allowAudioMixedSampleRateAdaptiveness)
-        val adapted = LightStart.adaptiveAudio(base)
+        @Suppress("DEPRECATION")
+        val adapted = LightStart.adaptiveAudio(DefaultTrackSelector.Parameters.Builder()).build()
         assertTrue(adapted.allowAudioMixedChannelCountAdaptiveness)
         assertTrue(adapted.allowAudioMixedSampleRateAdaptiveness)
         // Nothing else moves: no forced bitrate, mime types still must match.

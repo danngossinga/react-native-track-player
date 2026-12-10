@@ -70,16 +70,21 @@ internal object LightStart {
         return made
     }
 
-    /** [base] with audio qualities that differ only by bitrate allowed to adapt (part 1 above). */
-    fun adaptiveAudio(base: DefaultTrackSelector.Parameters): DefaultTrackSelector.Parameters =
-        base.buildUpon()
+    /**
+     * [builder] with audio qualities that differ only by bitrate allowed to adapt (part 1 above).
+     * Takes a builder, not parameters, so the JVM tests can check it without `buildUpon`, which
+     * needs Android's SparseArray.
+     */
+    fun adaptiveAudio(builder: DefaultTrackSelector.Parameters.Builder): DefaultTrackSelector.Parameters.Builder =
+        builder
             .setAllowAudioMixedChannelCountAdaptiveness(true)
             .setAllowAudioMixedSampleRateAdaptiveness(true)
-            .build()
 
     /** A track selector for a player this library builds (the crossfade engines). */
     fun trackSelector(context: Context): DefaultTrackSelector =
-        DefaultTrackSelector(context.applicationContext).apply { setParameters(adaptiveAudio(parameters)) }
+        DefaultTrackSelector(context.applicationContext).apply {
+            setParameters(adaptiveAudio(parameters.buildUpon()).build())
+        }
 
     /**
      * For a player built elsewhere (KotlinAudio's, standard mode): same parameters on its own
@@ -91,7 +96,7 @@ internal object LightStart {
             Log.w(TAG, "light_start selector_unavailable")
             return false
         }
-        selector.setParameters(adaptiveAudio(selector.parameters))
+        selector.setParameters(adaptiveAudio(selector.parameters.buildUpon()).build())
         return true
     }
 
