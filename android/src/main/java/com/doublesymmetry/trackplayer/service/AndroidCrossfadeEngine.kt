@@ -136,6 +136,8 @@ internal class AndroidCrossfadeEngine(
     val player: ExoPlayer = ExoPlayer.Builder(context)
         .setMediaSourceFactory(mediaSourceFactory)
         .setLoadControl(crossfadeLoadControl(playBufferMs))
+        // Light start like AVPlayer: lowest quality first, then climb (LightStart.kt).
+        .setBandwidthMeter(LightStart.bandwidthMeter(context))
         .build()
         .apply {
             volume = 0f

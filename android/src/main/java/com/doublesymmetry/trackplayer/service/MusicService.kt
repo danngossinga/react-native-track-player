@@ -628,6 +628,10 @@ class MusicService : HeadlessJsTaskService() {
         crossfadeEnabled = playerOptions?.getBoolean(CROSSFADE_KEY, false) ?: false
         automaticallyUpdateNotificationMetadata = playerOptions?.getBoolean(AUTO_UPDATE_METADATA, true) ?: true
 
+        // Light start like AVPlayer, in both modes: the meter is made (and put in ExoPlayer's
+        // singleton slot, which KotlinAudio's player reads) before any player exists (LightStart.kt).
+        LightStart.bandwidthMeter(this)
+
         standardPlayerFactory = {
             QueuedAudioPlayer(this@MusicService, playerConfig, bufferConfig, cacheConfig)
         }
