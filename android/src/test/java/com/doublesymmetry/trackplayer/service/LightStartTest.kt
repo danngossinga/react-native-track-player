@@ -1,11 +1,14 @@
-// Android starts an adaptive track on its lightest quality like AVPlayer (LightStart.kt). These
-// tests pin the parts that run without a device: the first estimate is below any quality, the
-// audio qualities may adapt as one group, and the singleton slot of ExoPlayer's meter is found
-// by type and set, which the standard mode needs.
+// Every new track starts on its lightest quality, then climbs (LightStart.kt). These tests pin the
+// parts that run without a device: when a selection is "starting", what it then reads from the
+// meter, that the audio qualities may adapt as one group, and that the standard mode's selector
+// has exactly one factory field RNTP can swap.
 package com.doublesymmetry.trackplayer.service
 
+import android.os.Handler
 import com.google.android.exoplayer2.trackselection.DefaultTrackSelector
-import com.google.android.exoplayer2.upstream.DefaultBandwidthMeter
+import com.google.android.exoplayer2.trackselection.ExoTrackSelection
+import com.google.android.exoplayer2.upstream.BandwidthMeter
+import com.google.android.exoplayer2.upstream.TransferListener
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -13,27 +16,67 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LightStartTest {
-    class OneSlot {
-        companion object {
-            @JvmStatic
-            var instance: OneSlot? = null
-        }
+    private class FixedMeter(private val estimate: Long) : BandwidthMeter {
+        override fun getBitrateEstimate(): Long = estimate
+        override fun getTransferListener(): TransferListener? = null
+        override fun addEventListener(eventHandler: Handler, eventListener: BandwidthMeter.EventListener) = Unit
+        override fun removeEventListener(eventListener: BandwidthMeter.EventListener) = Unit
     }
 
-    class TwoSlots {
-        companion object {
-            @JvmStatic
-            var first: TwoSlots? = null
+    private class OneSlot(var factory: CharSequence = "old", val other: Int = 0)
 
-            @JvmStatic
-            var second: TwoSlots? = null
-        }
-    }
+    private class TwoSlots(var first: CharSequence = "a", var second: CharSequence = "b")
 
     @Test
     fun startsBelowTheLightestDjeelooQuality() {
         // Media's lightest rendition is 96 kbit/s (R-MED-345); any estimate under it picks it.
-        assertTrue(LightStart.INITIAL_BITRATE_ESTIMATE < 96_000L)
+        assertTrue(LightStart.START_BITRATE_ESTIMATE < 96_000L)
+    }
+
+    @Test
+    fun aNewTrackReadsTheLightEstimateUntilItPlays() {
+        val start = LightStart.StartPhase(2)
+        val meter = LightStart.StartMeter(FixedMeter(5_000_000L), start)
+        start.update(playbackPositionUs = 0L, loadedSegments = 0)
+        assertEquals(LightStart.START_BITRATE_ESTIMATE, meter.bitrateEstimate)
+        start.update(playbackPositionUs = 0L, loadedSegments = 1)
+        assertEquals(LightStart.START_BITRATE_ESTIMATE, meter.bitrateEstimate)
+        // The position moved: the track plays, the real estimate applies from now on.
+        start.update(playbackPositionUs = 40_000L, loadedSegments = 1)
+        assertEquals(5_000_000L, meter.bitrateEstimate)
+        start.update(playbackPositionUs = 40_000L, loadedSegments = 0)
+        assertEquals(5_000_000L, meter.bitrateEstimate)
+    }
+
+    @Test
+    fun aPreloadedTrackStopsBeingLightAfterItsStartSegments() {
+        // Never plays while preloaded (position stays), so only the count ends the start.
+        val start = LightStart.StartPhase(2)
+        start.update(playbackPositionUs = 0L, loadedSegments = 0)
+        start.update(playbackPositionUs = 0L, loadedSegments = 1)
+        assertTrue(start.light)
+        start.update(playbackPositionUs = 0L, loadedSegments = 2)
+        assertFalse(start.light)
+    }
+
+    @Test
+    fun theStartSegmentCountIsTheOption() {
+        val start = LightStart.StartPhase(3)
+        start.update(playbackPositionUs = 0L, loadedSegments = 0)
+        start.update(playbackPositionUs = 0L, loadedSegments = 2)
+        assertTrue(start.light)
+        start.update(playbackPositionUs = 0L, loadedSegments = 3)
+        assertFalse(start.light)
+    }
+
+    @Test
+    fun aReselectionMidTrackIsNeverLight() {
+        // Chunks already loaded at the first update: the track is not starting.
+        val start = LightStart.StartPhase(2)
+        val meter = LightStart.StartMeter(FixedMeter(5_000_000L), start)
+        start.update(playbackPositionUs = 12_000_000L, loadedSegments = 3)
+        assertFalse(start.light)
+        assertEquals(5_000_000L, meter.bitrateEstimate)
     }
 
     @Test
@@ -55,22 +98,24 @@ class LightStartTest {
     }
 
     @Test
-    fun setsTheOneStaticSlotOfItsOwnType() {
-        val value = OneSlot()
-        assertTrue(LightStart.installStaticOfType(OneSlot::class.java, value))
-        assertSame(value, OneSlot.instance)
+    fun setsTheOneFieldOfTheGivenType() {
+        val target = OneSlot()
+        assertTrue(LightStart.replaceFieldOfType(target, CharSequence::class.java, "new"))
+        assertEquals("new", target.factory)
     }
 
     @Test
-    fun refusesWhenTheSlotIsAmbiguous() {
-        assertFalse(LightStart.installStaticOfType(TwoSlots::class.java, TwoSlots()))
+    fun refusesWhenTheFieldIsAmbiguous() {
+        val target = TwoSlots()
+        assertFalse(LightStart.replaceFieldOfType(target, CharSequence::class.java, "new"))
+        assertSame("a", target.first)
     }
 
     @Test
-    fun exoPlayersMeterHasExactlyOneSingletonSlot() {
-        // The standard mode depends on this: KotlinAudio's ExoPlayer reads the singleton.
-        val slots = DefaultBandwidthMeter::class.java.declaredFields.filter {
-            java.lang.reflect.Modifier.isStatic(it.modifiers) && it.type == DefaultBandwidthMeter::class.java
+    fun exoPlayersSelectorHasExactlyOneFactoryField() {
+        // The standard mode depends on this: KotlinAudio's ExoPlayer builds its own selector.
+        val slots = DefaultTrackSelector::class.java.declaredFields.filter {
+            !java.lang.reflect.Modifier.isStatic(it.modifiers) && it.type == ExoTrackSelection.Factory::class.java
         }
         assertEquals(1, slots.size)
     }

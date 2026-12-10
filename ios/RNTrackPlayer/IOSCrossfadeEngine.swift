@@ -84,6 +84,9 @@ final class IOSCrossfadeEngine {
     /// How much audio (s) a track needs before it starts (`playBuffer`, 2.5 s by default, as on
     /// Android). Read at every load.
     var playBufferSeconds: () -> Double = { playBufferDefaultSeconds }
+    /// How many start segments of a new item come in its lightest quality (`lightStartSegments`,
+    /// 2 by default, as on Android). Read at every load.
+    var lightStartSegments: () -> Int = { lightStartSegmentsDefault }
     /// How far ahead AVPlayer buffers once a track plays: the value this engine always used.
     static let playingForwardBufferSeconds: Double = 6
     /// AVPlayer reads a forward buffer of 0 as "choose for me", which buffers more, not less: a
@@ -96,6 +99,9 @@ final class IOSCrossfadeEngine {
     }
     private let player = AVPlayer()
     private var pendingAsset: AVURLAsset?
+    /// The current item's light start (IOSLightStart, PlaybackBackend.swift): lowest quality until
+    /// it plays or has its start segments.
+    private var lightStart: IOSLightStart?
     private var itemStatusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     /// Watches for the first `.playing` after a start to switch the item to its playing buffer.
@@ -219,6 +225,11 @@ final class IOSCrossfadeEngine {
                 }
 
                 let item = AVPlayerItem(asset: asset)
+                // Every new item starts on its lightest quality, then climbs (DJE-268).
+                let engineName = self.name
+                self.lightStart = IOSLightStart(item: item, startSegments: self.lightStartSegments()) { line in
+                    IOSPlaybackLog.log("\(engineName) \(line)")
+                }
                 // Until it is ready, the item only asks for the start buffer: AVPlayer reports the
                 // item ready once that much has arrived instead of filling its playing buffer.
                 item.preferredForwardBufferDuration = Self.startForwardBufferSeconds(playBuffer: self.playBufferSeconds())
@@ -327,6 +338,7 @@ final class IOSCrossfadeEngine {
         startSettleObservation = nil
         player.automaticallyWaitsToMinimizeStalling = true
         IOSPlaybackLog.log("\(name) started, stall wait on")
+        lightStart?.played()
         // Time to first sound (DJE-268): the same marker as Android's audio_playout_start
         // (AndroidCrossfadeEngine), in wall-clock ms. On iOS the sound follows the first .playing
         // within a few ms, so this stands for the real sound. It is taken on main after the KVO

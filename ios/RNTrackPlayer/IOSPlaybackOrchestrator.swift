@@ -138,6 +138,14 @@ final class IOSPlaybackOrchestrator {
             engineB.playBufferSeconds = playBufferSeconds
         }
     }
+    /// How many start segments of a new item come in its lightest quality (`lightStartSegments`);
+    /// both engines read it at every load.
+    var lightStartSegments: () -> Int = { lightStartSegmentsDefault } {
+        didSet {
+            engineA.lightStartSegments = lightStartSegments
+            engineB.lightStartSegments = lightStartSegments
+        }
+    }
     private var activeEngine: IOSCrossfadeEngine
     private var standbyEngine: IOSCrossfadeEngine
     /// The ping-pong queue. It is the only store of that queue: the backend no longer

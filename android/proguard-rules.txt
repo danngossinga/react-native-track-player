@@ -10,8 +10,8 @@
     private android.support.v4.media.session.MediaSessionCompat mediaSession;
 }
 
-# Light start (LightStart.kt): the standard mode's ExoPlayer reads DefaultBandwidthMeter's
-# singleton, which RNTP fills by reflection (found by type). Keep that static field.
--keepclassmembers class com.google.android.exoplayer2.upstream.DefaultBandwidthMeter {
-    static com.google.android.exoplayer2.upstream.DefaultBandwidthMeter *;
+# Light start (LightStart.kt): the standard mode's DefaultTrackSelector (built inside KotlinAudio)
+# gets RNTP's selection factory by reflection, found by type. Keep that field.
+-keepclassmembers class com.google.android.exoplayer2.trackselection.DefaultTrackSelector {
+    com.google.android.exoplayer2.trackselection.ExoTrackSelection$Factory *;
 }

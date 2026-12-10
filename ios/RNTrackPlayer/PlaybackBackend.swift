@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 /// How long a crossfade engine waits for a track to become ready before giving up, unless the app
@@ -1047,5 +1048,123 @@ final class PlaybackBackendFacade {
                 "code": "playback_backend_rollback_failed"
             ]
         )
+    }
+}
+
+// MARK: - Light start (DJE-268)
+
+/// Every new preparation of an adaptive (HLS) track starts on its lightest quality, then AVPlayer
+/// chooses by the measured network: the same rule as Android (LightStart.kt), in both playback
+/// modes (owner's choices of 2026-12-10: "light then climb", then "every start that is not
+/// preloaded starts light, not only the first").
+///
+/// Why: the start segments the proxy prepares during the press are the lightest quality (96k).
+/// Once AVPlayer has measured a good network it starts the next track straight in 192k: it then
+/// waits for two heavy segments and throws the prepared light ones away, about +1 s to the sound on
+/// a weak 4G link without a ceiling (2026-12-10).
+///
+/// The rule: a new item gets a peak bit rate of 1 bit/s (below every quality, so AVPlayer takes the
+/// lowest one) until it plays or it has asked for `startSegments` media segments (the setupPlayer
+/// option `lightStartSegments`, 2 by default: the segments the proxy predicts). Then the peak is
+/// lifted (0, no limit: the proxy's master already holds only the qualities the listener's ceiling
+/// allows) and AVPlayer climbs at its own pace. A preloaded item (crossfade) thus also starts with
+/// at most `startSegments` light segments.
+let lightStartSegmentsDefault = 2
+
+/// The `lightStartSegments` option: nil when it is not a whole number of at least 1 (booleans
+/// refused), so the default is kept. Android reads it the same way (MusicService).
+func lightStartSegmentsOption(_ value: Any?) -> Int? {
+    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+    let count = number.doubleValue
+    guard count.isFinite, count >= 1, count < Double(Int32.max) else { return nil }
+    return Int(count)
+}
+
+/// The app's `lightStartSegments`, taken at setupPlayer only (a setup constant on both phones, as
+/// on Android where it is built into each player's track selector). Locked because the module's
+/// queue writes it and the players (main) read it at every new item.
+final class LightStartSetting {
+    private let lock = NSLock()
+    private var value = lightStartSegmentsDefault
+
+    var segments: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    /// Takes a valid `lightStartSegments` from the setup options; any other value keeps the default.
+    func apply(_ options: [String: Any]) {
+        guard let count = lightStartSegmentsOption(options["lightStartSegments"]) else { return }
+        lock.lock()
+        value = count
+        lock.unlock()
+    }
+}
+
+/// Whether an item is still starting: true from its creation until it plays or has asked for
+/// `startSegments` media segments, then false for good. Android's StartPhase has the same rule.
+struct LightStartPhase {
+    let startSegments: Int
+    private(set) var light = true
+
+    init(startSegments: Int) {
+        self.startSegments = max(1, startSegments)
+    }
+
+    /// Returns true when this call ends the start (the caller then lifts the peak once).
+    mutating func update(mediaRequests: Int, playing: Bool) -> Bool {
+        guard light else { return false }
+        if playing || mediaRequests >= startSegments {
+            light = false
+            return true
+        }
+        return false
+    }
+}
+
+/// Applies the light start to one AVPlayerItem. Main thread only (its KVO hops to main).
+final class IOSLightStart {
+    /// Below every quality, so AVPlayer takes the lowest one (Android: START_BITRATE_ESTIMATE).
+    static let startPeakBitRate: Double = 1
+
+    private weak var item: AVPlayerItem?
+    private var phase: LightStartPhase
+    private var loadObservation: NSKeyValueObservation?
+    private let log: (String) -> Void
+
+    init(item: AVPlayerItem, startSegments: Int, log: @escaping (String) -> Void) {
+        self.item = item
+        self.phase = LightStartPhase(startSegments: startSegments)
+        self.log = log
+        item.preferredPeakBitRate = Self.startPeakBitRate
+        // Each loaded range comes with the segment requests behind it in the access log.
+        loadObservation = item.observe(\.loadedTimeRanges, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.check(playing: false) }
+        }
+    }
+
+    deinit {
+        loadObservation?.invalidate()
+    }
+
+    var isLight: Bool { phase.light }
+
+    /// The item this light start applies to (nil once it is gone).
+    var watchedItem: AVPlayerItem? { item }
+
+    /// The item started playing: the start is over.
+    func played() {
+        check(playing: true)
+    }
+
+    private func check(playing: Bool) {
+        guard let item = item else { return }
+        let requests = item.accessLog()?.events.reduce(0) { $0 + max(0, $1.numberOfMediaRequests) } ?? 0
+        guard phase.update(mediaRequests: requests, playing: playing) else { return }
+        loadObservation?.invalidate()
+        loadObservation = nil
+        item.preferredPeakBitRate = 0
+        log("light_start lifted playing=\(playing) mediaRequests=\(requests)")
     }
 }

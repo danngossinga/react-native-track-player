@@ -1,5 +1,7 @@
+import AVFoundation
 import XCTest
 @testable import RNTrackPlayerBackendCore
+import SwiftAudioEx
 
 final class PlaybackBackendTransactionTests: XCTestCase {
     // The crossfade engines' load timeout (`prepareTimeoutMs`): parser, stored value, backend step.
@@ -2006,5 +2008,67 @@ final class OutputWarmUpTests: XCTestCase {
         XCTAssertEqual(setting.milliseconds, 4_000)
         XCTAssertEqual(setting.apply(["outputWarmUpMaxMs": NSNumber(value: 0)]), false)
         XCTAssertEqual(setting.milliseconds, 4_000)
+    }
+
+    // Light start (DJE-268): every new item starts on its lightest quality until it plays or has
+    // asked for its start segments (`lightStartSegments`, 2 by default), same rule as Android.
+
+    func testLightStartSegmentsOptionTakesWholeNumbersOfAtLeastOne() {
+        XCTAssertEqual(lightStartSegmentsOption(NSNumber(value: 3)), 3)
+        XCTAssertEqual(lightStartSegmentsOption(NSNumber(value: 1)), 1)
+        XCTAssertEqual(lightStartSegmentsOption(NSNumber(value: 2.7)), 2)
+        XCTAssertNil(lightStartSegmentsOption(nil))
+        XCTAssertNil(lightStartSegmentsOption("2"))
+        XCTAssertNil(lightStartSegmentsOption(NSNumber(value: true)))
+        XCTAssertNil(lightStartSegmentsOption(NSNumber(value: 0)))
+        XCTAssertNil(lightStartSegmentsOption(NSNumber(value: 0.5)))
+        XCTAssertNil(lightStartSegmentsOption(NSNumber(value: -2)))
+    }
+
+    func testLightStartSettingKeepsTheDefaultUntilTheAppGivesAValidValue() {
+        let setting = LightStartSetting()
+        XCTAssertEqual(setting.segments, 2)
+        setting.apply(["lightStartSegments": "4"])
+        XCTAssertEqual(setting.segments, 2)
+        setting.apply(["lightStartSegments": NSNumber(value: 4)])
+        XCTAssertEqual(setting.segments, 4)
+    }
+
+    func testANewItemIsLightUntilItPlays() {
+        var phase = LightStartPhase(startSegments: 2)
+        XCTAssertFalse(phase.update(mediaRequests: 0, playing: false))
+        XCTAssertFalse(phase.update(mediaRequests: 1, playing: false))
+        XCTAssertTrue(phase.light)
+        XCTAssertTrue(phase.update(mediaRequests: 1, playing: true))
+        XCTAssertFalse(phase.light)
+        // Ended once: later calls change nothing.
+        XCTAssertFalse(phase.update(mediaRequests: 5, playing: true))
+    }
+
+    func testAPreloadedItemStopsBeingLightAfterItsStartSegments() {
+        var phase = LightStartPhase(startSegments: 2)
+        XCTAssertFalse(phase.update(mediaRequests: 1, playing: false))
+        XCTAssertTrue(phase.update(mediaRequests: 2, playing: false))
+        XCTAssertFalse(phase.light)
+    }
+
+    func testTheLightPeakIsBelowTheLightestDjeelooQuality() {
+        // Media's lightest rendition is 96 kbit/s (R-MED-345); any peak under it picks it.
+        XCTAssertLessThan(IOSLightStart.startPeakBitRate, 96_000)
+    }
+
+    func testANewItemGetsTheLightPeak() {
+        let item = AVPlayerItem(url: URL(string: "https://example.invalid/master.m3u8")!)
+        let start = IOSLightStart(item: item, startSegments: 2) { _ in }
+        XCTAssertEqual(item.preferredPeakBitRate, IOSLightStart.startPeakBitRate)
+        XCTAssertTrue(start.isLight)
+        start.played()
+        XCTAssertEqual(item.preferredPeakBitRate, 0)
+        XCTAssertFalse(start.isLight)
+    }
+
+    func testTheStandardModeFindsSwiftAudioExsAVPlayer() {
+        // The standard mode depends on this: SwiftAudioEx 1.1.0 keeps its AVPlayer private.
+        XCTAssertNotNil(IOSStandardLightStart.avPlayer(of: QueuedAudioPlayer()))
     }
 }

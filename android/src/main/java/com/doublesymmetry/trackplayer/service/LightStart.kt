@@ -1,79 +1,74 @@
-// Android starts an adaptive (HLS) track on its lightest quality, as AVPlayer does on iOS, then
-// climbs once it has measured the network (DJE-268, owner's choice of 2026-12-10).
+// Every new preparation of an adaptive (HLS) track starts on its lightest quality, then the player
+// chooses by the measured network: the same rule as the iOS player (IOSLightStart.swift), in both
+// playback modes (DJE-268, owner's choices of 2026-12-10: "light then climb", then "every start
+// that is not preloaded starts light, not only the first").
 //
-// Why: AVPlayer starts on the first quality its master lists (Djeeloo lists the lightest first)
-// and moves up after the first sound. ExoPlayer instead went straight to the best quality, so
-// without a ceiling (Wi-Fi) it threw away the light start the proxy had prepared during the press
-// and waited for a heavy segment: about +410 ms to the first sound on a weak link (emulator,
-// three-quality title, 2026-12-10).
+// Why: the start segments the proxy prepares during the press are the lightest quality (96k).
+// Once a player has measured a good network it starts the next track straight in 192k: it then
+// waits for two heavy segments and throws the prepared light ones away, about +1 s to the sound
+// on a weak 4G link without a ceiling (both phones, 2026-12-10).
 //
-// Root cause (ExoPlayer 2.19.0, read on the Mac): Media's master lists each quality with
-// BANDWIDTH and CODECS only, so the formats ExoPlayer derives have no channel count and no sample
-// rate (-1). DefaultTrackSelector then refuses to group them for adaptation
-// (`AudioTrackInfo.isCompatibleForAdaptationWith` asks for equal, known values unless
-// `allowAudioMixedChannelCountAdaptiveness` / `allowAudioMixedSampleRateAdaptiveness`), makes each
-// quality a fixed selection of its own and takes the best: 192k, whatever the network.
+// The rule ("light start"): a selection made for a track that has loaded nothing yet sees a network
+// of 1 bit/s, so it takes the lowest quality, until the track plays (its position moves) or it has
+// loaded `startSegments` segments (the setupPlayer option `lightStartSegments`, 2 by default: the
+// segments the proxy predicts). Then it sees the real estimate and climbs at ExoPlayer's usual
+// pace (10 s of buffer before an increase). A preloaded track (crossfade) thus also starts with
+// at most `startSegments` light segments instead of filling its whole buffer with them.
 //
-// How, two parts that only work together:
-// 1. Each player's DefaultTrackSelector allows mixed channel count and sample rate for audio, so
-//    the three qualities form one adaptive group. They really are alike (AAC-LC, same layout,
-//    one aligned timeline: R-MED-345); only the master leaves those values out.
-// 2. One DefaultBandwidthMeter whose estimate starts at 1 bit/s. No quality fits it, so
-//    AdaptiveTrackSelection takes the lowest one; the meter replaces the guess with measured
-//    throughput as data arrives, and ExoPlayer climbs at its usual pace (it also falls back to the
-//    light start after a network type change, its `resetOnNetworkTypeChange` default).
+// Root cause of a second problem fixed here (ExoPlayer 2.19.0, read on the Mac): Media's master
+// lists each quality with BANDWIDTH and CODECS only, so the formats ExoPlayer derives have no
+// channel count and no sample rate (-1). DefaultTrackSelector then refuses to group them for
+// adaptation (`AudioTrackInfo.isCompatibleForAdaptationWith`) unless
+// `allowAudioMixedChannelCountAdaptiveness` / `allowAudioMixedSampleRateAdaptiveness`, and makes
+// each quality a fixed selection of its own: the best one, whatever the network. The qualities
+// really are alike (AAC-LC, same layout, one aligned timeline: R-MED-345).
 //
 // Choices a reader could not guess:
-// - The same meter serves both playback modes. The crossfade engines take it through
-//   `ExoPlayer.Builder.setBandwidthMeter`. The standard mode's ExoPlayer is built inside
-//   KotlinAudio, which uses `DefaultBandwidthMeter.getSingletonInstance`, so the meter is also put
-//   in that singleton's slot before any player is built. The slot is found by its type, not its
-//   name, so a release build that renames fields still finds it; if it cannot be set, a log line
-//   says so (the bench checks for it) and the standard mode keeps ExoPlayer's own guess.
-// - The meter is shared by the process: once it has measured, a later track starts from that
-//   measure, not from the lightest quality. Any other ExoPlayer2 user built later in the app
-//   (none today) would share it too.
-// - Not a quality cap: toggling `forceLowestBitrate` after the start would make ExoPlayer's HLS
-//   period drop its buffer when the quality changes (HlsSampleStreamWrapper's reset), an audible
-//   gap; a low first estimate switches at segment boundaries like any adaptive step.
+// - The crossfade engines build their own DefaultTrackSelector with the light start factory. The
+//   standard mode's ExoPlayer is built inside KotlinAudio with ExoPlayer's default factory, which
+//   has no hook: RNTP swaps the factory field of that selector (found by its type, so a release
+//   build that renames fields still finds it) right after construction, before any track is
+//   prepared. If the swap fails, a log line says so (the bench checks for it) and the standard
+//   mode keeps ExoPlayer's own choice.
+// - Not a quality cap: lifting `maxAudioBitrate` or `forceLowestBitrate` after the start makes a
+//   new selection whose first pick differs from the loaded chunks, and ExoPlayer's HLS period then
+//   drops its buffer (HlsSampleStreamWrapper's reset), an audible gap. A selection that sees a low
+//   estimate switches at a segment boundary like any adaptive step.
+// - A selection made while chunks are already loaded (a reselection mid-track) is never light, so
+//   it behaves as before.
+// - The selection keeps ExoPlayer's default adaptive settings (the ones KotlinAudio and the engines
+//   used before), passed explicitly because the factory's own copies are private.
 package com.doublesymmetry.trackplayer.service
 
 import android.content.Context
+import android.os.Handler
 import android.util.Log
 import com.google.android.exoplayer2.ExoPlayer
+import com.google.android.exoplayer2.source.TrackGroup
+import com.google.android.exoplayer2.source.chunk.MediaChunk
+import com.google.android.exoplayer2.source.chunk.MediaChunkIterator
+import com.google.android.exoplayer2.trackselection.AdaptiveTrackSelection
 import com.google.android.exoplayer2.trackselection.DefaultTrackSelector
-import com.google.android.exoplayer2.upstream.DefaultBandwidthMeter
+import com.google.android.exoplayer2.trackselection.ExoTrackSelection
+import com.google.android.exoplayer2.upstream.BandwidthMeter
+import com.google.android.exoplayer2.upstream.TransferListener
+import com.google.android.exoplayer2.util.Clock
+import com.google.common.collect.ImmutableList
 import java.lang.reflect.Modifier
 
 internal object LightStart {
-    /** Below every quality, so ExoPlayer's first choice is the lowest one, as on iOS. */
-    const val INITIAL_BITRATE_ESTIMATE = 1L
+    /** What a starting selection sees: below every quality, so the lowest one is taken. */
+    const val START_BITRATE_ESTIMATE = 1L
+
+    /** The `lightStartSegments` default: the two start segments the proxy predicts (ADR 0069). */
+    const val DEFAULT_START_SEGMENTS = 2
 
     private const val TAG = "RNTP-LightStart"
 
-    @Volatile
-    private var meter: DefaultBandwidthMeter? = null
-
     /**
-     * The process's meter, made on first use and also installed as ExoPlayer's singleton so the
-     * standard mode uses it. Call before building any player.
-     */
-    @Synchronized
-    fun bandwidthMeter(context: Context): DefaultBandwidthMeter {
-        meter?.let { return it }
-        val made = DefaultBandwidthMeter.Builder(context.applicationContext)
-            .setInitialBitrateEstimate(INITIAL_BITRATE_ESTIMATE)
-            .build()
-        meter = made
-        val installed = installStaticOfType(DefaultBandwidthMeter::class.java, made)
-        Log.i(TAG, if (installed) "light_start installed" else "light_start singleton_unavailable")
-        return made
-    }
-
-    /**
-     * [builder] with audio qualities that differ only by bitrate allowed to adapt (part 1 above).
-     * Takes a builder, not parameters, so the JVM tests can check it without `buildUpon`, which
-     * needs Android's SparseArray.
+     * [builder] with audio qualities that differ only by bitrate allowed to adapt. Takes a builder,
+     * not parameters, so the JVM tests can check it without `buildUpon`, which needs Android's
+     * SparseArray.
      */
     fun adaptiveAudio(builder: DefaultTrackSelector.Parameters.Builder): DefaultTrackSelector.Parameters.Builder =
         builder
@@ -81,42 +76,129 @@ internal object LightStart {
             .setAllowAudioMixedSampleRateAdaptiveness(true)
 
     /** A track selector for a player this library builds (the crossfade engines). */
-    fun trackSelector(context: Context): DefaultTrackSelector =
-        DefaultTrackSelector(context.applicationContext).apply {
+    fun trackSelector(context: Context, startSegments: Int): DefaultTrackSelector =
+        DefaultTrackSelector(context.applicationContext, SelectionFactory(startSegments)).apply {
             setParameters(adaptiveAudio(parameters.buildUpon()).build())
         }
 
     /**
-     * For a player built elsewhere (KotlinAudio's, standard mode): same parameters on its own
-     * selector. Returns false, with a log line, when that selector is not a DefaultTrackSelector.
+     * For a player built elsewhere (KotlinAudio's, standard mode), before it prepares anything:
+     * same parameters, and the light start factory put in its selector. Returns false, with a log
+     * line, when either part cannot be done.
      */
-    fun applyTo(player: ExoPlayer): Boolean {
+    fun applyTo(player: ExoPlayer, startSegments: Int): Boolean {
         val selector = player.trackSelector as? DefaultTrackSelector
         if (selector == null) {
             Log.w(TAG, "light_start selector_unavailable")
             return false
         }
         selector.setParameters(adaptiveAudio(selector.parameters.buildUpon()).build())
-        return true
+        val installed = replaceFieldOfType(selector, ExoTrackSelection.Factory::class.java, SelectionFactory(startSegments))
+        Log.i(TAG, if (installed) "light_start installed" else "light_start factory_unavailable")
+        return installed
     }
 
     /**
-     * Puts [value] in the one static field of [owner] whose type is [owner] itself (the
-     * singleton slot). Returns false when there is not exactly one such field or it cannot be set.
+     * Puts [value] in the one instance field of [target]'s own class whose declared type is [type].
+     * Returns false when there is not exactly one such field or it cannot be set.
      */
-    fun <T : Any> installStaticOfType(owner: Class<T>, value: T): Boolean {
-        val slots = owner.declaredFields.filter { field ->
-            Modifier.isStatic(field.modifiers) && field.type == owner
+    fun <T : Any> replaceFieldOfType(target: Any, type: Class<T>, value: T): Boolean {
+        val slots = target.javaClass.declaredFields.filter { field ->
+            !Modifier.isStatic(field.modifiers) && field.type == type
         }
         val slot = slots.singleOrNull() ?: return false
-        // Under the class lock that the singleton getter takes, so a first call racing with this
-        // write cannot leave its own meter in the slot.
-        return synchronized(owner) {
-            runCatching {
-                slot.isAccessible = true
-                slot.set(null, value)
-                slot.get(null) === value
-            }.getOrDefault(false)
+        return runCatching {
+            slot.isAccessible = true
+            slot.set(target, value)
+            slot.get(target) === value
+        }.getOrDefault(false)
+    }
+
+    /** ExoPlayer's default adaptive factory, whose selections start light. */
+    class SelectionFactory(private val startSegments: Int) : AdaptiveTrackSelection.Factory() {
+        override fun createAdaptiveTrackSelection(
+            group: TrackGroup,
+            tracks: IntArray,
+            type: Int,
+            bandwidthMeter: BandwidthMeter,
+            adaptationCheckpoints: ImmutableList<AdaptiveTrackSelection.AdaptationCheckpoint>
+        ): AdaptiveTrackSelection {
+            val start = StartPhase(startSegments)
+            return Selection(group, tracks, type, StartMeter(bandwidthMeter, start), adaptationCheckpoints, start)
+        }
+    }
+
+    /**
+     * Whether a selection is still starting. Decided at its first update (light only if nothing
+     * was loaded yet) and ended for good once the track plays or holds [startSegments] segments.
+     * ExoPlayer updates a selection on its loading thread only.
+     */
+    class StartPhase(private val startSegments: Int) {
+        @Volatile
+        var light = true
+            private set
+        private var firstPositionUs: Long? = null
+
+        fun update(playbackPositionUs: Long, loadedSegments: Int) {
+            if (!light) return
+            val first = firstPositionUs
+            if (first == null) {
+                firstPositionUs = playbackPositionUs
+                if (loadedSegments > 0) light = false
+                return
+            }
+            if (playbackPositionUs > first || loadedSegments >= startSegments) light = false
+        }
+    }
+
+    /** The player's meter, except that a starting selection reads [START_BITRATE_ESTIMATE]. */
+    class StartMeter(private val meter: BandwidthMeter, private val start: StartPhase) : BandwidthMeter {
+        override fun getBitrateEstimate(): Long =
+            if (start.light) START_BITRATE_ESTIMATE else meter.bitrateEstimate
+
+        override fun getTimeToFirstByteEstimateUs(): Long = meter.timeToFirstByteEstimateUs
+
+        override fun getTransferListener(): TransferListener? = meter.transferListener
+
+        override fun addEventListener(eventHandler: Handler, eventListener: BandwidthMeter.EventListener) =
+            meter.addEventListener(eventHandler, eventListener)
+
+        override fun removeEventListener(eventListener: BandwidthMeter.EventListener) =
+            meter.removeEventListener(eventListener)
+    }
+
+    /** ExoPlayer's adaptive selection with its default settings, told where the start is. */
+    class Selection(
+        group: TrackGroup,
+        tracks: IntArray,
+        type: Int,
+        meter: BandwidthMeter,
+        adaptationCheckpoints: List<AdaptiveTrackSelection.AdaptationCheckpoint>,
+        private val start: StartPhase
+    ) : AdaptiveTrackSelection(
+        group,
+        tracks,
+        type,
+        meter,
+        AdaptiveTrackSelection.DEFAULT_MIN_DURATION_FOR_QUALITY_INCREASE_MS.toLong(),
+        AdaptiveTrackSelection.DEFAULT_MAX_DURATION_FOR_QUALITY_DECREASE_MS.toLong(),
+        AdaptiveTrackSelection.DEFAULT_MIN_DURATION_TO_RETAIN_AFTER_DISCARD_MS.toLong(),
+        AdaptiveTrackSelection.DEFAULT_MAX_WIDTH_TO_DISCARD,
+        AdaptiveTrackSelection.DEFAULT_MAX_HEIGHT_TO_DISCARD,
+        AdaptiveTrackSelection.DEFAULT_BANDWIDTH_FRACTION,
+        AdaptiveTrackSelection.DEFAULT_BUFFERED_FRACTION_TO_LIVE_EDGE_FOR_QUALITY_INCREASE,
+        adaptationCheckpoints,
+        Clock.DEFAULT
+    ) {
+        override fun updateSelectedTrack(
+            playbackPositionUs: Long,
+            bufferedDurationUs: Long,
+            availableDurationUs: Long,
+            queue: MutableList<out MediaChunk>,
+            mediaChunkIterators: Array<out MediaChunkIterator>
+        ) {
+            start.update(playbackPositionUs, queue.size)
+            super.updateSelectedTrack(playbackPositionUs, bufferedDurationUs, availableDurationUs, queue, mediaChunkIterators)
         }
     }
 }

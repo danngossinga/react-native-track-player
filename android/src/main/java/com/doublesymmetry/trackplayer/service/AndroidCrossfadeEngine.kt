@@ -123,7 +123,8 @@ internal class AndroidCrossfadeEngine(
     override val name: String,
     audioContentType: Int,
     handleAudioFocus: Boolean,
-    playBufferMs: Int = DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS
+    playBufferMs: Int = DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
+    lightStartSegments: Int = LightStart.DEFAULT_START_SEGMENTS
 ) : AndroidCrossfadeEnginePort {
     private val httpDataSourceFactory = DefaultHttpDataSource.Factory()
     private val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
@@ -136,9 +137,8 @@ internal class AndroidCrossfadeEngine(
     val player: ExoPlayer = ExoPlayer.Builder(context)
         .setMediaSourceFactory(mediaSourceFactory)
         .setLoadControl(crossfadeLoadControl(playBufferMs))
-        // Light start like AVPlayer: lowest quality first, then climb (LightStart.kt).
-        .setBandwidthMeter(LightStart.bandwidthMeter(context))
-        .setTrackSelector(LightStart.trackSelector(context))
+        // Every new track starts on its lightest quality, then climbs (LightStart.kt).
+        .setTrackSelector(LightStart.trackSelector(context, lightStartSegments))
         .build()
         .apply {
             volume = 0f

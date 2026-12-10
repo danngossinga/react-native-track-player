@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import SwiftAudioEx
 
@@ -272,6 +273,9 @@ final class StandardPlaybackBackend: IOSPlaybackBackendRouting {
     // SwiftAudioEx retains the listener during asynchronous removal. Use a
     // separate identity so deinit never passes its dying self to that closure.
     private let seekListener = NSObject()
+    private let stateListener = NSObject()
+    /// Every new item starts on its lightest quality, then climbs (IOSStandardLightStart).
+    private var lightStart: IOSStandardLightStart?
     private(set) var queueReloadCount = 0
 
     init(
@@ -292,7 +296,10 @@ final class StandardPlaybackBackend: IOSPlaybackBackendRouting {
         initiallyAuthoritative: Bool = false,
         incomingQueue: [Track]? = nil,
         incomingQueueProvider: (() -> [Track])? = nil,
-        queueProvider: @escaping () -> [Track]
+        queueProvider: @escaping () -> [Track],
+        // The app's lightStartSegments, read at every new item.
+        lightStartSegments: @escaping () -> Int = { lightStartSegmentsDefault },
+        lightStartLog: @escaping (String) -> Void = { _ in }
     ) {
         self.player = player
         self.transitionGenerationSidecar = transitionGenerationSidecar
@@ -321,11 +328,17 @@ final class StandardPlaybackBackend: IOSPlaybackBackendRouting {
                 self?.didCompleteNativeSeek(position: event.seconds, didFinish: event.didFinish)
             }
         }
+        lightStart = IOSStandardLightStart(source: player, startSegments: lightStartSegments, log: lightStartLog)
+        // A state change may follow a new AVPlayer (SwiftAudioEx recreates it after a failure).
+        player.event.stateChange.addListener(stateListener) { [weak self] _ in
+            DispatchQueue.main.async { self?.lightStart?.refresh() }
+        }
     }
 
     deinit {
         seekReadinessPoll?.cancel()
         player.event.seek.removeListener(seekListener)
+        player.event.stateChange.removeListener(stateListener)
     }
 
     private func onMain<Value>(_ operation: () throws -> Value) rethrows -> Value {
@@ -638,6 +651,8 @@ final class StandardPlaybackBackend: IOSPlaybackBackendRouting {
         onMain {
             if disposed { return }
             disposed = true
+            lightStart?.stop()
+            lightStart = nil
             cancelPendingSeeks()
             isAuthoritative = false
             if !controlSurfaceRelinquished {
@@ -901,4 +916,104 @@ func playbackBackendError(code: String, message: String) -> Error {
         NSLocalizedDescriptionKey: message,
         "code": code
     ])
+}
+
+/// Light start for the standard mode (IOSLightStart, PlaybackBackend.swift; DJE-268): every new
+/// item SwiftAudioEx puts in its AVPlayer starts on its lightest quality, until it plays or has its
+/// start segments.
+///
+/// SwiftAudioEx 1.1.0 (pinned in the podspec) builds its AVPlayerItems inside its AVPlayerWrapper
+/// and exposes neither that AVPlayer nor the item. This reads `AudioPlayer.wrapper` then
+/// `AVPlayerWrapper.avPlayer` through Mirror, which needs no access level, and watches the AVPlayer
+/// by KVO: `currentItem` (new items only, so an item already playing when the watch begins is left
+/// alone; SwiftAudioEx replaces the item on main, so the peak is set before AVPlayer picks a
+/// quality) and `timeControlStatus` (the first .playing ends the start). If the
+/// AVPlayer cannot be found, a log line says so and the standard mode keeps AVPlayer's own choice.
+/// SwiftAudioEx can recreate its AVPlayer after a failure, so the backend calls `refresh()` at each
+/// player state change and the watch moves to the new one.
+final class IOSStandardLightStart {
+    private weak var source: AnyObject?
+    private weak var avPlayer: AVPlayer?
+    private var itemObservation: NSKeyValueObservation?
+    private var statusObservation: NSKeyValueObservation?
+    private var current: IOSLightStart?
+    private var reportedMissing = false
+    private let startSegments: () -> Int
+    private let log: (String) -> Void
+
+    init(source: AnyObject, startSegments: @escaping () -> Int, log: @escaping (String) -> Void) {
+        self.source = source
+        self.startSegments = startSegments
+        self.log = log
+        refresh()
+    }
+
+    deinit {
+        itemObservation?.invalidate()
+        statusObservation?.invalidate()
+    }
+
+    /// Watches the source's current AVPlayer, moving the watch if SwiftAudioEx made a new one.
+    func refresh() {
+        guard let source = source else { return }
+        guard let player = Self.avPlayer(of: source) else {
+            if !reportedMissing {
+                reportedMissing = true
+                log("light_start player_unavailable")
+            }
+            return
+        }
+        if player === avPlayer { return }
+        avPlayer = player
+        itemObservation = player.observe(\.currentItem, options: [.new]) { [weak self] observed, _ in
+            let item = observed.currentItem
+            if Thread.isMainThread {
+                self?.itemChanged(item)
+            } else {
+                DispatchQueue.main.async { self?.itemChanged(item) }
+            }
+        }
+        statusObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observed, _ in
+            DispatchQueue.main.async {
+                guard let self = self, observed.timeControlStatus == .playing,
+                      let current = self.current, current.watchedItem === observed.currentItem else { return }
+                current.played()
+            }
+        }
+        log("light_start installed")
+    }
+
+    /// Stops watching (the backend is disposed).
+    func stop() {
+        itemObservation?.invalidate()
+        statusObservation?.invalidate()
+        itemObservation = nil
+        statusObservation = nil
+        current = nil
+        avPlayer = nil
+    }
+
+    private func itemChanged(_ item: AVPlayerItem?) {
+        guard let item = item else { return }
+        if current?.watchedItem === item { return }
+        current = IOSLightStart(item: item, startSegments: startSegments(), log: log)
+    }
+
+    /// The AVPlayer inside a SwiftAudioEx AudioPlayer: `wrapper` (on AudioPlayer, found on the
+    /// class chain since the source is a subclass), then `avPlayer` on that wrapper.
+    static func avPlayer(of source: AnyObject) -> AVPlayer? {
+        guard let wrapper = child(named: "wrapper", in: Mirror(reflecting: source)) else { return nil }
+        return child(named: "avPlayer", in: Mirror(reflecting: wrapper)) as? AVPlayer
+    }
+
+    private static func child(named label: String, in mirror: Mirror) -> Any? {
+        var next: Mirror? = mirror
+        while let current = next {
+            if let found = current.children.first(where: { $0.label == label }) {
+                return found.value
+            }
+            next = current.superclassMirror
+        }
+        return nil
+    }
 }

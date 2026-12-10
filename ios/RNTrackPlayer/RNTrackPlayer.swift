@@ -70,6 +70,9 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     }()
     /// How much audio the crossfade engines wait for before starting a track (`playBuffer`, setup only).
     private let playBuffer = PlayBufferSetting()
+    /// How many start segments of a new track come in its lightest quality (`lightStartSegments`,
+    /// setup only), both modes.
+    private let lightStart = LightStartSetting()
     private let playbackBackendAuthority = PlaybackBackendAuthority()
     private let playerEventTokensLock = NSLock()
     private var playerEventTokens: [ObjectIdentifier: PlaybackBackendEventToken] = [:]
@@ -476,6 +479,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
                 incomingQueueProvider = { [weak self] in self?.playerTracks() ?? [] }
             }
             let source = initiallyAuthoritative ? player : makeStandardPlayerCandidate()
+            let lightStartSetting = lightStart
             return StandardPlaybackBackend(
                 player: source,
                 transitionGenerationSidecar: transitionGenerationSidecar,
@@ -503,13 +507,16 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
                 incomingQueueProvider: incomingQueueProvider,
                 queueProvider: { [weak source] in
                     return source?.items.compactMap { $0 as? Track } ?? []
-                })
+                },
+                lightStartSegments: { lightStartSetting.segments },
+                lightStartLog: { line in IOSPlaybackLog.log("standard \(line)") })
         case .pingPong:
             let queuePlayer = player
             let orchestrator = IOSPlaybackOrchestrator()
             orchestrator.prepareTimeoutMs = { [weak self] in self?.prepareTimeout.milliseconds ?? prepareTimeoutDefaultMs }
             orchestrator.playStartTimeoutMs = { [weak self] in self?.playStartTimeout.milliseconds ?? playStartTimeoutDefaultMs }
             orchestrator.playBufferSeconds = { [weak self] in self?.playBuffer.seconds ?? playBufferDefaultSeconds }
+            orchestrator.lightStartSegments = { [weak self] in self?.lightStart.segments ?? lightStartSegmentsDefault }
             return PingPongPlaybackBackend(
                 player: queuePlayer,
                 orchestrator: orchestrator,
@@ -846,9 +853,11 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         crossfadeEnabled = config["crossfade"] as? Bool ?? false
         applyTimeouts(config)
         playBuffer.apply(config)
+        lightStart.apply(config)
         playbackOrchestrator.prepareTimeoutMs = { [weak self] in self?.prepareTimeout.milliseconds ?? prepareTimeoutDefaultMs }
         playbackOrchestrator.playStartTimeoutMs = { [weak self] in self?.playStartTimeout.milliseconds ?? playStartTimeoutDefaultMs }
         playbackOrchestrator.playBufferSeconds = { [weak self] in self?.playBuffer.seconds ?? playBufferDefaultSeconds }
+        playbackOrchestrator.lightStartSegments = { [weak self] in self?.lightStart.segments ?? lightStartSegmentsDefault }
         let initialBackend: PlaybackBackendKind = crossfadeEnabled ? .pingPong : .standard
         installPlaybackBackendFacade(initialKind: initialBackend)
 
