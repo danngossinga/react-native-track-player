@@ -52,6 +52,7 @@ TRACK_PLAYER_PROMISE_METHOD(play, "(Lcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(pause, "(Lcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(stop, "(Lcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(setPlayWhenReady, "(ZLcom/facebook/react/bridge/Promise;)V")
+TRACK_PLAYER_PROMISE_METHOD(setOutputWarm, "(ZLcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(getPlayWhenReady, "(Lcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(retry, "(Lcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(seekTo, "(DLcom/facebook/react/bridge/Promise;)V")
@@ -103,6 +104,7 @@ NativeTrackPlayerModuleSpecJSI::NativeTrackPlayerModuleSpecJSI(
   methodMap_["pause"] = MethodMetadata {0, __hostFunction_NativeTrackPlayerModuleSpecJSI_pause};
   methodMap_["stop"] = MethodMetadata {0, __hostFunction_NativeTrackPlayerModuleSpecJSI_stop};
   methodMap_["setPlayWhenReady"] = MethodMetadata {1, __hostFunction_NativeTrackPlayerModuleSpecJSI_setPlayWhenReady};
+  methodMap_["setOutputWarm"] = MethodMetadata {1, __hostFunction_NativeTrackPlayerModuleSpecJSI_setOutputWarm};
   methodMap_["getPlayWhenReady"] = MethodMetadata {0, __hostFunction_NativeTrackPlayerModuleSpecJSI_getPlayWhenReady};
   methodMap_["retry"] = MethodMetadata {0, __hostFunction_NativeTrackPlayerModuleSpecJSI_retry};
   methodMap_["seekTo"] = MethodMetadata {1, __hostFunction_NativeTrackPlayerModuleSpecJSI_seekTo};

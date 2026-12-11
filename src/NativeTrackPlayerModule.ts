@@ -73,6 +73,7 @@ export interface Spec extends TurboModule {
   pause(): Promise<void>;
   stop(): Promise<void>;
   setPlayWhenReady(playWhenReady: boolean): Promise<boolean>;
+  setOutputWarm(warm: boolean): Promise<void>;
   getPlayWhenReady(): Promise<boolean>;
   retry(): Promise<void>;
   seekTo(time: Double): Promise<void>;

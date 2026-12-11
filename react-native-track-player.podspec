@@ -27,5 +27,7 @@ Pod::Spec.new do |s|
     s.dependency "React-NativeModulesApple"
     s.dependency "ReactCommon/turbomodule/core"
   end
+  # Pinned: the standard mode reads its private AVPlayer for the light start
+  # (IOSLightStart.avPlayer(inAudioPlayer:) in ios/RNTrackPlayer/PlaybackBackend.swift).
   s.dependency "SwiftAudioEx", "1.1.0"
 end
