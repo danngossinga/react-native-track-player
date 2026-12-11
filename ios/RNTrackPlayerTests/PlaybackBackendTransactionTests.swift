@@ -1,7 +1,6 @@
 import AVFoundation
 import XCTest
 @testable import RNTrackPlayerBackendCore
-import SwiftAudioEx
 
 final class PlaybackBackendTransactionTests: XCTestCase {
     // The crossfade engines' load timeout (`prepareTimeoutMs`): parser, stored value, backend step.
@@ -2067,8 +2066,32 @@ final class OutputWarmUpTests: XCTestCase {
         XCTAssertFalse(start.isLight)
     }
 
-    func testTheStandardModeFindsSwiftAudioExsAVPlayer() {
-        // The standard mode depends on this: SwiftAudioEx 1.1.0 keeps its AVPlayer private.
-        XCTAssertNotNil(IOSStandardLightStart.avPlayer(of: QueuedAudioPlayer()))
+    func testTheStandardModeFindsAnAVPlayerKeptPrivateTheSwiftAudioExWay() {
+        // Same shape as SwiftAudioEx 1.1.0: a subclass of the player whose base class holds a
+        // `wrapper`, which holds a private `avPlayer`. The app logs light_start player_unavailable
+        // if the real library ever differs (the bench checks for it).
+        XCTAssertTrue(IOSLightStart.avPlayer(inAudioPlayer: FakeQueuedAudioPlayer()) === FakeQueuedAudioPlayer.lastWrapper?.exposed)
+        XCTAssertNil(IOSLightStart.avPlayer(inAudioPlayer: NSObject()))
     }
+}
+
+/// Mimics how SwiftAudioEx 1.1.0 holds its AVPlayer (AudioPlayer.wrapper, AVPlayerWrapper.avPlayer).
+private final class FakeAVPlayerWrapper {
+    private var avPlayer = AVPlayer()
+    var exposed: AVPlayer { avPlayer }
+}
+
+private class FakeAudioPlayer {
+    let wrapper: Any
+
+    init() {
+        let made = FakeAVPlayerWrapper()
+        FakeQueuedAudioPlayer.lastWrapper = made
+        wrapper = made
+    }
+}
+
+private final class FakeQueuedAudioPlayer: FakeAudioPlayer {
+    static var lastWrapper: FakeAVPlayerWrapper?
+    let queue: [Int] = []
 }

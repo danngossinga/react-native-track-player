@@ -1167,4 +1167,24 @@ final class IOSLightStart {
         item.preferredPeakBitRate = 0
         log("light_start lifted playing=\(playing) mediaRequests=\(requests)")
     }
+
+    /// The AVPlayer inside a SwiftAudioEx 1.1.0 AudioPlayer (standard mode, IOSStandardLightStart):
+    /// `wrapper` (on AudioPlayer, found on the class chain since the source is a subclass), then
+    /// `avPlayer` on that wrapper, read through Mirror, which needs no access level. Kept here,
+    /// without SwiftAudioEx types, so the unit tests (which do not link SwiftAudioEx) can check it.
+    static func avPlayer(inAudioPlayer source: AnyObject) -> AVPlayer? {
+        guard let wrapper = child(named: "wrapper", in: Mirror(reflecting: source)) else { return nil }
+        return child(named: "avPlayer", in: Mirror(reflecting: wrapper)) as? AVPlayer
+    }
+
+    private static func child(named label: String, in mirror: Mirror) -> Any? {
+        var next: Mirror? = mirror
+        while let current = next {
+            if let found = current.children.first(where: { $0.label == label }) {
+                return found.value
+            }
+            next = current.superclassMirror
+        }
+        return nil
+    }
 }

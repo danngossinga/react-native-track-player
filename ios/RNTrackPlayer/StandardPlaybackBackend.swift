@@ -956,7 +956,7 @@ final class IOSStandardLightStart {
     /// Watches the source's current AVPlayer, moving the watch if SwiftAudioEx made a new one.
     func refresh() {
         guard let source = source else { return }
-        guard let player = Self.avPlayer(of: source) else {
+        guard let player = IOSLightStart.avPlayer(inAudioPlayer: source) else {
             if !reportedMissing {
                 reportedMissing = true
                 log("light_start player_unavailable")
@@ -997,23 +997,5 @@ final class IOSStandardLightStart {
         guard let item = item else { return }
         if current?.watchedItem === item { return }
         current = IOSLightStart(item: item, startSegments: startSegments(), log: log)
-    }
-
-    /// The AVPlayer inside a SwiftAudioEx AudioPlayer: `wrapper` (on AudioPlayer, found on the
-    /// class chain since the source is a subclass), then `avPlayer` on that wrapper.
-    static func avPlayer(of source: AnyObject) -> AVPlayer? {
-        guard let wrapper = child(named: "wrapper", in: Mirror(reflecting: source)) else { return nil }
-        return child(named: "avPlayer", in: Mirror(reflecting: wrapper)) as? AVPlayer
-    }
-
-    private static func child(named label: String, in mirror: Mirror) -> Any? {
-        var next: Mirror? = mirror
-        while let current = next {
-            if let found = current.children.first(where: { $0.label == label }) {
-                return found.value
-            }
-            next = current.superclassMirror
-        }
-        return nil
     }
 }
