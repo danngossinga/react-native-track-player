@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import RNTrackPlayerBackendCore
 
@@ -1804,4 +1805,312 @@ private final class TransactionBarrier {
         inFlight -= 1
         lock.unlock()
     }
+}
+
+// Output warm-up (time to first sound, step 5b): silence on the output while a finger is on a
+// song, on until stop(), the player's own start (the module stops it), or the maximum hold.
+// Android: OutputWarmUpTest (same cases).
+final class OutputWarmUpTests: XCTestCase {
+    private final class FakeOutput: IOSSilentOutput {
+        var starts = 0
+        var stops = 0
+        var refuses = false
+        var isRunning = false
+        func start() -> Bool {
+            if refuses { return false }
+            starts += 1
+            isRunning = true
+            return true
+        }
+        func stop() {
+            stops += 1
+            isRunning = false
+        }
+    }
+
+    func testAPressWarmsOnlyWhenThePlayerNeitherMeansToPlayNorPlays() {
+        XCTAssertTrue(outputWarmUpWanted(playWhenReady: false, playing: false, settling: false))
+        XCTAssertTrue(outputWarmUpWanted(playWhenReady: false, playing: false, settling: true), "paused on a loaded track")
+        XCTAssertFalse(outputWarmUpWanted(playWhenReady: true, playing: false, settling: true), "loading or buffering to play")
+        XCTAssertTrue(outputWarmUpWanted(playWhenReady: true, playing: false, settling: false), "play intent left after the queue ended")
+        XCTAssertFalse(outputWarmUpWanted(playWhenReady: false, playing: true, settling: false))
+        XCTAssertFalse(outputWarmUpWanted(playWhenReady: true, playing: true, settling: false))
+    }
+
+    func testAnOutputTheSystemStoppedEndsItAndANewPressStartsItAgain() {
+        let output = FakeOutput()
+        let warmUp = IOSOutputWarmUp(output: output)
+        warmUp.start(maxHoldMs: 60_000)
+        // An interruption stopped the engine.
+        output.isRunning = false
+        XCTAssertFalse(warmUp.isOn)
+        XCTAssertFalse(warmUp.isHeld)
+        // The next start cleans the stopped one up, then starts again.
+        XCTAssertTrue(warmUp.start(maxHoldMs: 60_000))
+        XCTAssertEqual(output.stops, 1)
+        XCTAssertEqual(output.starts, 2)
+        warmUp.stop()
+    }
+
+    func testStartsOnceAndStopsOnce() {
+        let output = FakeOutput()
+        let warmUp = IOSOutputWarmUp(output: output)
+        XCTAssertTrue(warmUp.start(maxHoldMs: 60_000))
+        XCTAssertTrue(warmUp.start(maxHoldMs: 60_000), "a second press keeps it on")
+        XCTAssertTrue(warmUp.isOn)
+        XCTAssertEqual(output.starts, 1)
+        warmUp.stop()
+        warmUp.stop()
+        XCTAssertFalse(warmUp.isOn)
+        XCTAssertEqual(output.stops, 1)
+    }
+
+    func testAnOutputThatCannotStartLeavesItOff() {
+        let output = FakeOutput()
+        output.refuses = true
+        let warmUp = IOSOutputWarmUp(output: output)
+        XCTAssertFalse(warmUp.start(maxHoldMs: 60_000))
+        XCTAssertFalse(warmUp.isOn)
+        warmUp.stop()
+        XCTAssertEqual(output.stops, 0)
+    }
+
+    func testTheMaximumHoldEndsItAndTellsTheModule() {
+        let output = FakeOutput()
+        let queue = DispatchQueue(label: "output-warm-up-test")
+        let warmUp = IOSOutputWarmUp(output: output, expiryQueue: queue)
+        let expired = expectation(description: "expired")
+        warmUp.onExpired = { expired.fulfill() }
+        warmUp.start(maxHoldMs: 20)
+        wait(for: [expired], timeout: 5)
+        XCTAssertFalse(warmUp.isOn)
+        XCTAssertEqual(output.stops, 1)
+    }
+
+    func testAStopBeforeTheMaximumHoldCancelsTheExpiry() {
+        let output = FakeOutput()
+        let queue = DispatchQueue(label: "output-warm-up-test")
+        let warmUp = IOSOutputWarmUp(output: output, expiryQueue: queue)
+        let expired = expectation(description: "never expired")
+        expired.isInverted = true
+        warmUp.onExpired = { expired.fulfill() }
+        warmUp.start(maxHoldMs: 50)
+        warmUp.stop()
+        wait(for: [expired], timeout: 0.3)
+        XCTAssertEqual(output.stops, 1)
+    }
+
+    func testANewPressPushesTheMaximumHoldBack() {
+        let output = FakeOutput()
+        let queue = DispatchQueue(label: "output-warm-up-test")
+        let warmUp = IOSOutputWarmUp(output: output, expiryQueue: queue)
+        warmUp.start(maxHoldMs: 100)
+        // Re-armed far away: the first expiry no longer ends it.
+        warmUp.start(maxHoldMs: 60_000)
+        let settled = expectation(description: "past the first hold")
+        queue.asyncAfter(deadline: .now() + .milliseconds(300)) { settled.fulfill() }
+        wait(for: [settled], timeout: 5)
+        XCTAssertTrue(warmUp.isOn)
+        warmUp.stop()
+    }
+
+    func testARequestReturnsAtOnceAndStartsOnTheWorkQueue() {
+        let output = FakeOutput()
+        let work = DispatchQueue(label: "output-warm-up-work")
+        work.suspend()
+        let warmUp = IOSOutputWarmUp(output: output, workQueue: work)
+        var sessionActivated = false
+        warmUp.request(maxHoldMs: 60_000, beforeStart: { sessionActivated = true })
+        // Nothing ran on the caller's thread, but the session is already held for it.
+        XCTAssertEqual(output.starts, 0)
+        XCTAssertTrue(warmUp.isHeld)
+        work.resume()
+        work.sync {}
+        XCTAssertTrue(sessionActivated)
+        XCTAssertEqual(output.starts, 1)
+        XCTAssertTrue(warmUp.isOn)
+        let released = expectation(description: "released")
+        warmUp.release { released.fulfill() }
+        wait(for: [released], timeout: 5)
+        XCTAssertEqual(output.stops, 1)
+        XCTAssertFalse(warmUp.isHeld)
+    }
+
+    func testAReleaseBeforeTheQueuedStartMeansItNeverStarts() {
+        let output = FakeOutput()
+        let work = DispatchQueue(label: "output-warm-up-work")
+        work.suspend()
+        let warmUp = IOSOutputWarmUp(output: output, workQueue: work)
+        var sessionActivated = false
+        warmUp.request(maxHoldMs: 60_000, beforeStart: { sessionActivated = true })
+        warmUp.release(reason: "player_playing")
+        XCTAssertFalse(warmUp.isHeld, "released at once for the module's session")
+        work.resume()
+        work.sync {}
+        XCTAssertFalse(sessionActivated)
+        XCTAssertEqual(output.starts, 0)
+    }
+
+    func testANewPressRightAfterACancelRunsAgain() {
+        let output = FakeOutput()
+        let work = DispatchQueue(label: "output-warm-up-work")
+        let warmUp = IOSOutputWarmUp(output: output, workQueue: work)
+        warmUp.request(maxHoldMs: 60_000)
+        work.sync {}
+        warmUp.release()
+        warmUp.request(maxHoldMs: 60_000)
+        XCTAssertTrue(warmUp.isHeld, "the newer press holds the session at once")
+        work.sync {}
+        XCTAssertTrue(warmUp.isOn)
+        XCTAssertEqual(output.starts, 2)
+        XCTAssertEqual(output.stops, 1)
+        warmUp.stop()
+    }
+
+    func testAnEngineTheSystemStoppedNoLongerHoldsTheSession() {
+        let output = FakeOutput()
+        let work = DispatchQueue(label: "output-warm-up-work")
+        let warmUp = IOSOutputWarmUp(output: output, workQueue: work)
+        warmUp.request(maxHoldMs: 60_000)
+        work.sync {}
+        output.isRunning = false
+        XCTAssertFalse(warmUp.isHeld)
+        warmUp.release()
+        work.sync {}
+    }
+
+    func testAFailedQueuedStartLetsTheSessionGoAndTellsTheModule() {
+        let output = FakeOutput()
+        output.refuses = true
+        let warmUp = IOSOutputWarmUp(output: output, workQueue: DispatchQueue(label: "output-warm-up-work"))
+        let failed = expectation(description: "failed")
+        warmUp.request(maxHoldMs: 60_000, onFailed: { failed.fulfill() })
+        wait(for: [failed], timeout: 5)
+        XCTAssertFalse(warmUp.isHeld)
+    }
+
+    func testTheMaximumHoldOfARequestLetsTheSessionGo() {
+        let output = FakeOutput()
+        let warmUp = IOSOutputWarmUp(output: output, workQueue: DispatchQueue(label: "output-warm-up-work"))
+        let expired = expectation(description: "expired")
+        warmUp.onExpired = { expired.fulfill() }
+        warmUp.request(maxHoldMs: 20)
+        wait(for: [expired], timeout: 5)
+        XCTAssertFalse(warmUp.isHeld)
+        XCTAssertEqual(output.stops, 1)
+    }
+
+    func testItsOptionKeepsTheDefaultUntilTheAppGivesAValidValue() {
+        let setting = TimeoutSetting(optionKey: "outputWarmUpMaxMs", defaultMs: outputWarmUpMaxDefaultMs)
+        XCTAssertEqual(setting.milliseconds, 10_000)
+        XCTAssertEqual(setting.apply(["outputWarmUpMaxMs": NSNumber(value: 4_000)]), true)
+        XCTAssertEqual(setting.milliseconds, 4_000)
+        XCTAssertEqual(setting.apply(["outputWarmUpMaxMs": NSNumber(value: 0)]), false)
+        XCTAssertEqual(setting.milliseconds, 4_000)
+    }
+
+    // Light start (DJE-268): every new item starts on its lightest quality until it plays or has
+    // asked for its start segments (`lightStartSegments`, 2 by default), same rule as Android.
+
+    func testLightStartSegmentsOptionTakesWholeNumbersOfAtLeastOne() {
+        XCTAssertEqual(lightStartSegmentsOption(NSNumber(value: 3)), 3)
+        XCTAssertEqual(lightStartSegmentsOption(NSNumber(value: 1)), 1)
+        XCTAssertEqual(lightStartSegmentsOption(NSNumber(value: 2.7)), 2)
+        XCTAssertNil(lightStartSegmentsOption(nil))
+        XCTAssertNil(lightStartSegmentsOption("2"))
+        XCTAssertNil(lightStartSegmentsOption(NSNumber(value: true)))
+        XCTAssertNil(lightStartSegmentsOption(NSNumber(value: 0)))
+        XCTAssertNil(lightStartSegmentsOption(NSNumber(value: 0.5)))
+        XCTAssertNil(lightStartSegmentsOption(NSNumber(value: -2)))
+    }
+
+    func testLightStartSettingKeepsTheDefaultUntilTheAppGivesAValidValue() {
+        let setting = LightStartSetting()
+        XCTAssertEqual(setting.segments, 2)
+        setting.apply(["lightStartSegments": "4"])
+        XCTAssertEqual(setting.segments, 2)
+        setting.apply(["lightStartSegments": NSNumber(value: 4)])
+        XCTAssertEqual(setting.segments, 4)
+    }
+
+    func testANewItemIsLightUntilItPlays() {
+        var phase = LightStartPhase(startSegments: 2)
+        XCTAssertFalse(phase.update(mediaRequests: 0, playing: false))
+        XCTAssertFalse(phase.update(mediaRequests: 1, playing: false))
+        XCTAssertTrue(phase.light)
+        XCTAssertTrue(phase.update(mediaRequests: 1, playing: true))
+        XCTAssertFalse(phase.light)
+        // Ended once: later calls change nothing.
+        XCTAssertFalse(phase.update(mediaRequests: 5, playing: true))
+    }
+
+    func testAnItemBeingStartedStaysLightUntilItPlaysWhateverItAskedFor() {
+        var phase = LightStartPhase(startSegments: 2)
+        XCTAssertFalse(phase.update(mediaRequests: 3, playing: false, playAsked: true))
+        XCTAssertTrue(phase.light)
+        XCTAssertTrue(phase.update(mediaRequests: 3, playing: true, playAsked: true))
+        XCTAssertFalse(phase.light)
+    }
+
+    func testAPreloadedItemStopsBeingLightAfterItsStartSegments() {
+        var phase = LightStartPhase(startSegments: 2)
+        XCTAssertFalse(phase.update(mediaRequests: 1, playing: false))
+        XCTAssertTrue(phase.update(mediaRequests: 2, playing: false))
+        XCTAssertFalse(phase.light)
+    }
+
+    func testTheLightPeakIsBelowTheLightestDjeelooQuality() {
+        // Media's lightest rendition is 96 kbit/s (R-MED-345); any peak under it picks it.
+        XCTAssertLessThan(IOSLightStart.startPeakBitRate, 96_000)
+    }
+
+    func testANewItemGetsTheLightPeak() {
+        let item = AVPlayerItem(url: URL(string: "https://example.invalid/master.m3u8")!)
+        let start = IOSLightStart(item: item, startSegments: 2) { _ in }
+        XCTAssertEqual(item.preferredPeakBitRate, IOSLightStart.startPeakBitRate)
+        XCTAssertTrue(start.isLight)
+        start.played()
+        XCTAssertEqual(item.preferredPeakBitRate, 0)
+        XCTAssertFalse(start.isLight)
+    }
+
+    func testADroppedLightStartLeavesTheItemUncapped() {
+        let item = AVPlayerItem(url: URL(string: "https://example.invalid/master.m3u8")!)
+        var lines: [String] = []
+        var start: IOSLightStart? = IOSLightStart(item: item, startSegments: 2) { lines.append($0) }
+        XCTAssertNotNil(start)
+        XCTAssertEqual(item.preferredPeakBitRate, IOSLightStart.startPeakBitRate)
+        start = nil
+        XCTAssertEqual(item.preferredPeakBitRate, 0)
+        XCTAssertEqual(lines, ["light_start lifted reason=dropped"])
+    }
+
+    func testTheStandardModeFindsAnAVPlayerKeptPrivateTheSwiftAudioExWay() {
+        // Same shape as SwiftAudioEx 1.1.0: a subclass of the player whose base class holds a
+        // `wrapper`, which holds a private `avPlayer`. The app logs light_start player_unavailable
+        // if the real library ever differs (the bench checks for it).
+        XCTAssertTrue(IOSLightStart.avPlayer(inAudioPlayer: FakeQueuedAudioPlayer()) === FakeQueuedAudioPlayer.lastWrapper?.exposed)
+        XCTAssertNil(IOSLightStart.avPlayer(inAudioPlayer: NSObject()))
+    }
+}
+
+/// Mimics how SwiftAudioEx 1.1.0 holds its AVPlayer (AudioPlayer.wrapper, AVPlayerWrapper.avPlayer).
+private final class FakeAVPlayerWrapper {
+    private var avPlayer = AVPlayer()
+    var exposed: AVPlayer { avPlayer }
+}
+
+private class FakeAudioPlayer {
+    let wrapper: Any
+
+    init() {
+        let made = FakeAVPlayerWrapper()
+        FakeQueuedAudioPlayer.lastWrapper = made
+        wrapper = made
+    }
+}
+
+private final class FakeQueuedAudioPlayer: FakeAudioPlayer {
+    static var lastWrapper: FakeAVPlayerWrapper?
+    let queue: [Int] = []
 }

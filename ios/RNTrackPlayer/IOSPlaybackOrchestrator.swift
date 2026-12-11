@@ -138,9 +138,38 @@ final class IOSPlaybackOrchestrator {
             engineB.playBufferSeconds = playBufferSeconds
         }
     }
+    /// How many start segments of a new item come in its lightest quality (`lightStartSegments`);
+    /// both engines read it at every load.
+    var lightStartSegments: () -> Int = { lightStartSegmentsDefault } {
+        didSet {
+            engineA.lightStartSegments = lightStartSegments
+            engineB.lightStartSegments = lightStartSegments
+        }
+    }
     private var activeEngine: IOSCrossfadeEngine
     private var standbyEngine: IOSCrossfadeEngine
-    private var queue: [Track] = []
+    /// The ping-pong queue. It is the only store of that queue: the backend no longer
+    /// mirrors it in SwiftAudioEx's `QueuedAudioPlayer`, because adding items there made
+    /// that player load the first track on its own AVPlayer (a silent duplicate that
+    /// fetched the playlist, key and first segments a second time). Commands mutate it
+    /// on the backend admission queue while event handlers read it on the main thread,
+    /// so every change is copied into `queueSnapshot` under a lock.
+    private var queue: [Track] = [] {
+        didSet {
+            queueSnapshotLock.lock()
+            publishedQueue = queue
+            queueSnapshotLock.unlock()
+        }
+    }
+    private let queueSnapshotLock = NSLock()
+    private var publishedQueue: [Track] = []
+
+    /// A copy of the queue that any thread may read (see `queue`).
+    var queueSnapshot: [Track] {
+        queueSnapshotLock.lock()
+        defer { queueSnapshotLock.unlock() }
+        return publishedQueue
+    }
     private var runId = 0
     private var crossfadeContext: IOSCrossfadeContext?
     private var scheduledCrossfade: IOSScheduledCrossfade?
@@ -212,6 +241,8 @@ final class IOSPlaybackOrchestrator {
     /// How many skips went back to a position on the active engine that already held the song,
     /// instead of loading it again (read by tests).
     private(set) var activeRestartCount = 0
+    /// Whether the active engine's player is playing (read by tests).
+    var isActiveEnginePlaying: Bool { activeEngine.timeControlStatus == .playing }
 
     var isEndObservationScheduled: Bool {
         return endObserverWorkItem != nil
@@ -727,8 +758,15 @@ final class IOSPlaybackOrchestrator {
         seek(to: max(0, currentTime + offset), completion: completion)
     }
 
-    func skip(to index: Int, initialTime: Double = -1, completion: ((Result<Void, Error>) -> Void)? = nil) {
-        skip(to: index, initialTime: initialTime, reusePreparedStandby: true, completion: completion)
+    /// `playWhenReady`: nil keeps the play intent; true plays the song as soon as it is ready (no
+    /// separate play() round trip after the skip: time to first sound), false loads it paused.
+    func skip(
+        to index: Int,
+        initialTime: Double = -1,
+        playWhenReady: Bool? = nil,
+        completion: ((Result<Void, Error>) -> Void)? = nil
+    ) {
+        skip(to: index, initialTime: initialTime, reusePreparedStandby: true, playWhenReady: playWhenReady, completion: completion)
     }
 
     /// `reusePreparedStandby`: a skip asked for (the fan's tap, next, previous) may start the song
@@ -737,6 +775,7 @@ final class IOSPlaybackOrchestrator {
         to index: Int,
         initialTime: Double,
         reusePreparedStandby: Bool,
+        playWhenReady requestedPlay: Bool? = nil,
         completion: ((Result<Void, Error>) -> Void)?
     ) {
         guard queue.indices.contains(index) else {
@@ -744,7 +783,7 @@ final class IOSPlaybackOrchestrator {
             return
         }
         IOSPlaybackLog.log("skip to=\(index) initialTime=\(initialTime)")
-        let wasPlaying = playWhenReady
+        let wasPlaying = requestedPlay ?? playWhenReady
         // Read before the fade is cancelled: during a fade the song moves between engines, so the
         // active engine is not reused as it is.
         // A scheduled fade whose start has begun (`startingCrossfadeRunId` marks it) has told the
@@ -752,12 +791,18 @@ final class IOSPlaybackOrchestrator {
         crossfadeMutationLock.lock()
         let fadeStarting = scheduledCrossfade.map { $0.runId == startingCrossfadeRunId } ?? false
         crossfadeMutationLock.unlock()
-        let mayRestartActive = reusePreparedStandby && !fadeStarting
+        // A skip asked to play a paused player must not start the paused item as it is: it may have
+        // lived through a system event, and a paused item keeps the recovery reload (as play()).
+        let startsFromPause = requestedPlay == true && !playWhenReady
+        let mayRestartActive = reusePreparedStandby && !fadeStarting && !startsFromPause
             && state != .crossfading && state != .pausedDuringCrossfade
         operationRegistry.invalidateAll(reason: "skip")
         emitCrossfadeCancellationIfNeeded(errorCode: "skip")
         cancelActiveCrossfade(errorCode: "skip")
         cancelAllWork()
+        // The intent applies from the skip's start, as play() sets it at once and as on Android:
+        // published during the load, kept by a superseding skip and after a failed load.
+        if let requestedPlay { playWhenReady = requestedPlay }
         state = .skipping
         emitStateIfNeeded()
         loadIndex(
@@ -1175,6 +1220,8 @@ final class IOSPlaybackOrchestrator {
             && promotePreparedStandby(for: index, position: position)
         if restartsActive {
             activeRestartCount += 1
+            // A skip asked to load paused stops an engine that was playing.
+            if !autoPlay { activeEngine.pause() }
             IOSPlaybackLog.log("skip restarts active engine index=\(index)")
         } else if !reusesStandby {
             activeLoadCount += 1

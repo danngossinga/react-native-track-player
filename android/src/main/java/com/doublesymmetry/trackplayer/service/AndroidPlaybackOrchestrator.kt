@@ -105,12 +105,13 @@ internal class AndroidPlaybackOrchestrator private constructor(
         audioContentType: Int,
         handleAudioFocus: Boolean,
         playBufferMs: Int,
+        lightStartSegments: Int,
         delegate: AndroidPlaybackOrchestratorDelegate
     ) : this(
         scope,
         delegate,
-        AndroidCrossfadeEngine(context, "engineA", audioContentType, handleAudioFocus, playBufferMs),
-        AndroidCrossfadeEngine(context, "engineB", audioContentType, handleAudioFocus, playBufferMs)
+        AndroidCrossfadeEngine(context, "engineA", audioContentType, handleAudioFocus, playBufferMs, lightStartSegments),
+        AndroidCrossfadeEngine(context, "engineB", audioContentType, handleAudioFocus, playBufferMs, lightStartSegments)
     )
 
     private var activeEngine = engineA
@@ -570,7 +571,11 @@ internal class AndroidPlaybackOrchestrator private constructor(
         setState(AndroidPlaybackOrchestratorState.STOPPED)
     }
 
-    suspend fun skip(index: Int) = withPlaybackOperation { ticket ->
+    /**
+     * [requestedPlay]: null keeps the play intent; true plays the song as soon as it is ready (no
+     * separate play() round trip after the skip: time to first sound); false loads it paused.
+     */
+    suspend fun skip(index: Int, requestedPlay: Boolean? = null) = withPlaybackOperation { ticket ->
         if (index !in queue.indices) {
             throw RejectionException("The track index is out of bounds.", "index_out_of_bounds")
         }
@@ -578,6 +583,9 @@ internal class AndroidPlaybackOrchestrator private constructor(
         // player yet, so a song prepared there stays usable, as on iOS.
         val fadeOnlyArmed = scheduledCrossfadeStartNow != null
         cancelCrossfade("skip", promoteIncoming = false, keepStandby = fadeOnlyArmed)
+        // Set after the cancel, which reads the current intent; from here it holds for the load,
+        // as on iOS.
+        requestedPlay?.let { playWhenReady = it }
         startTrackAt(
             index,
             0L,
@@ -1063,6 +1071,8 @@ internal class AndroidPlaybackOrchestrator private constructor(
         notifySnapshotChanged()
         if (restartsActive) {
             androidXfadeLog("skip restarts active engine index=$index engine=${activeEngine.name}")
+            // A skip asked to load paused stops an engine that was playing.
+            if (!playWhenReady) activeEngine.pause()
             activeEngine.seekTo(positionMs, timeoutMs = prepareTimeoutMs(), ticket = ticket)
             ticket?.ensureActive()
         } else if (!reusesStandby) {

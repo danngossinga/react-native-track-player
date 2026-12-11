@@ -47,6 +47,19 @@ export interface PlayerOptions {
    */
   playBuffer?: number;
   /**
+   * How many start segments of every new adaptive (HLS) track come in its
+   * lightest quality, before the player chooses by the measured network. A
+   * track stays light until it plays or has loaded this many segments, so the
+   * start segments prepared during a press are used and the first sound comes
+   * sooner; the player then climbs at its own pace.
+   *
+   * iOS and Android, both backends, setup only. A whole number of at least 1;
+   * any other value keeps the default.
+   *
+   * @default 2
+   */
+  lightStartSegments?: number;
+  /**
    * Maximum cache size in kilobytes.
    *
    * Supported on Android only.
@@ -130,6 +143,12 @@ export interface PlayerOptions {
    * `prepareTimeoutMs`.
    */
   playStartTimeoutMs?: number;
+  /**
+   * iOS and Android: the longest, in milliseconds, the output stays warm after
+   * `setOutputWarm(true)` when nobody ends it (no play, no `setOutputWarm(false)`). Defaults to
+   * 10000. Same bounds and rules as `prepareTimeoutMs`.
+   */
+  outputWarmUpMaxMs?: number;
   /**
    * Standard backend (iOS and Android): how long, in milliseconds, a track restored by a backend
    * switch may take to be ready. Defaults to 5000. Same bounds and rules as `prepareTimeoutMs`.
