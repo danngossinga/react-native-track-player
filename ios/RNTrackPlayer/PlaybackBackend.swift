@@ -1064,11 +1064,13 @@ final class PlaybackBackendFacade {
 /// a weak 4G link without a ceiling (2026-12-10).
 ///
 /// The rule: a new item gets a peak bit rate of 1 bit/s (below every quality, so AVPlayer takes the
-/// lowest one) until it plays or it has asked for `startSegments` media segments (the setupPlayer
-/// option `lightStartSegments`, 2 by default: the segments the proxy predicts). Then the peak is
-/// lifted (0, no limit: the proxy's master already holds only the qualities the listener's ceiling
-/// allows) and AVPlayer climbs at its own pace. A preloaded item (crossfade) thus also starts with
-/// at most `startSegments` light segments.
+/// lowest one). An item being started (its AVPlayer is asked to play: rate above 0) keeps it until
+/// it plays; Android found that ending earlier makes the player re-plan before the first sound. A
+/// preloaded item (not asked to play yet) keeps it until it plays or has asked for `startSegments`
+/// media segments (the setupPlayer option `lightStartSegments`, 2 by default: the segments the
+/// proxy predicts), so it does not fill its buffer with them. Then the peak is lifted (0, no limit:
+/// the proxy's master already holds only the qualities the listener's ceiling allows) and AVPlayer
+/// climbs at its own pace.
 let lightStartSegmentsDefault = 2
 
 /// The `lightStartSegments` option: nil when it is not a whole number of at least 1 (booleans
@@ -1102,8 +1104,9 @@ final class LightStartSetting {
     }
 }
 
-/// Whether an item is still starting: true from its creation until it plays or has asked for
-/// `startSegments` media segments, then false for good. Android's StartPhase has the same rule.
+/// Whether an item is still starting: true from its creation until it plays, or, while it is not
+/// asked to play (a preload), until it has asked for `startSegments` media segments; then false for
+/// good. Android's StartPhase has the same rule.
 struct LightStartPhase {
     let startSegments: Int
     private(set) var light = true
@@ -1113,9 +1116,9 @@ struct LightStartPhase {
     }
 
     /// Returns true when this call ends the start (the caller then lifts the peak once).
-    mutating func update(mediaRequests: Int, playing: Bool) -> Bool {
+    mutating func update(mediaRequests: Int, playing: Bool, playAsked: Bool = false) -> Bool {
         guard light else { return false }
-        if playing || mediaRequests >= startSegments {
+        if playing || (!playAsked && mediaRequests >= startSegments) {
             light = false
             return true
         }
@@ -1131,11 +1134,14 @@ final class IOSLightStart {
     private weak var item: AVPlayerItem?
     private var phase: LightStartPhase
     private var loadObservation: NSKeyValueObservation?
+    private let playAsked: () -> Bool
     private let log: (String) -> Void
 
-    init(item: AVPlayerItem, startSegments: Int, log: @escaping (String) -> Void) {
+    /// `playAsked`: whether the item's AVPlayer is asked to play (Android: playWhenReady).
+    init(item: AVPlayerItem, startSegments: Int, playAsked: @escaping () -> Bool = { false }, log: @escaping (String) -> Void) {
         self.item = item
         self.phase = LightStartPhase(startSegments: startSegments)
+        self.playAsked = playAsked
         self.log = log
         item.preferredPeakBitRate = Self.startPeakBitRate
         // Each loaded range comes with the segment requests behind it in the access log.
@@ -1167,7 +1173,7 @@ final class IOSLightStart {
     private func check(playing: Bool) {
         guard let item = item else { return }
         let requests = item.accessLog()?.events.reduce(0) { $0 + max(0, $1.numberOfMediaRequests) } ?? 0
-        guard phase.update(mediaRequests: requests, playing: playing) else { return }
+        guard phase.update(mediaRequests: requests, playing: playing, playAsked: playAsked()) else { return }
         loadObservation?.invalidate()
         loadObservation = nil
         item.preferredPeakBitRate = 0

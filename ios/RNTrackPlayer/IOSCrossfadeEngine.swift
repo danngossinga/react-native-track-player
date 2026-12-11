@@ -227,7 +227,11 @@ final class IOSCrossfadeEngine {
                 let item = AVPlayerItem(asset: asset)
                 // Every new item starts on its lightest quality, then climbs (DJE-268).
                 let engineName = self.name
-                self.lightStart = IOSLightStart(item: item, startSegments: self.lightStartSegments()) { line in
+                self.lightStart = IOSLightStart(
+                    item: item,
+                    startSegments: self.lightStartSegments(),
+                    playAsked: { [weak self] in (self?.player.rate ?? 0) > 0 }
+                ) { line in
                     IOSPlaybackLog.log("\(engineName) \(line)")
                 }
                 // Until it is ready, the item only asks for the start buffer: AVPlayer reports the

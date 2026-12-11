@@ -133,14 +133,17 @@ internal class AndroidCrossfadeEngine(
     private var preparedTrackKey: String? = null
     private var operationGeneration = 0L
     private val playStartGate = PlayStartGate(nowMs = { SystemClock.elapsedRealtime() })
+    // Tells this engine's light start whether its track is being started or preloaded (LightStart.kt).
+    private val lightStartPlayIntent = LightStart.PlayIntent()
 
     val player: ExoPlayer = ExoPlayer.Builder(context)
         .setMediaSourceFactory(mediaSourceFactory)
         .setLoadControl(crossfadeLoadControl(playBufferMs))
         // Every new track starts on its lightest quality, then climbs (LightStart.kt).
-        .setTrackSelector(LightStart.trackSelector(context, lightStartSegments))
+        .setTrackSelector(LightStart.trackSelector(context, lightStartSegments, lightStartPlayIntent))
         .build()
         .apply {
+            LightStart.watch(this, lightStartPlayIntent)
             volume = 0f
             playWhenReady = false
             setAudioAttributes(

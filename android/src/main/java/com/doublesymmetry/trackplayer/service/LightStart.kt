@@ -9,11 +9,14 @@
 // on a weak 4G link without a ceiling (both phones, 2026-12-10).
 //
 // The rule ("light start"): a selection made for a track that has loaded nothing yet sees a network
-// of 1 bit/s, so it takes the lowest quality, until the track plays (its position moves) or it has
-// loaded `startSegments` segments (the setupPlayer option `lightStartSegments`, 2 by default: the
-// segments the proxy predicts). Then it sees the real estimate and climbs at ExoPlayer's usual
-// pace (10 s of buffer before an increase). A preloaded track (crossfade) thus also starts with
-// at most `startSegments` light segments instead of filling its whole buffer with them.
+// of 1 bit/s, so it takes the lowest quality. A track being started (its player is asked to play)
+// stays light until it plays (its position moves): ending earlier made ExoPlayer re-plan before
+// the first sound, about +60 ms on the emulator (2026-12-11). A preloaded track (its player is not
+// asked to play yet, or a next track loading early in the standard mode's playlist) stays light
+// until it plays or has loaded `startSegments` segments (the setupPlayer option
+// `lightStartSegments`, 2 by default: the segments the proxy predicts), so it does not fill its
+// whole buffer with them. Then the selection sees the real estimate and climbs at ExoPlayer's usual
+// pace (10 s of buffer before an increase).
 //
 // Root cause of a second problem fixed here (ExoPlayer 2.19.0, read on the Mac): Media's master
 // lists each quality with BANDWIDTH and CODECS only, so the formats ExoPlayer derives have no
@@ -44,6 +47,7 @@ import android.content.Context
 import android.os.Handler
 import android.util.Log
 import com.google.android.exoplayer2.ExoPlayer
+import com.google.android.exoplayer2.Player
 import com.google.android.exoplayer2.source.TrackGroup
 import com.google.android.exoplayer2.source.chunk.MediaChunk
 import com.google.android.exoplayer2.source.chunk.MediaChunkIterator
@@ -75,11 +79,34 @@ internal object LightStart {
             .setAllowAudioMixedChannelCountAdaptiveness(true)
             .setAllowAudioMixedSampleRateAdaptiveness(true)
 
-    /** A track selector for a player this library builds (the crossfade engines). */
-    fun trackSelector(context: Context, startSegments: Int): DefaultTrackSelector =
-        DefaultTrackSelector(context.applicationContext, SelectionFactory(startSegments)).apply {
+    /**
+     * A track selector for a player this library builds (the crossfade engines). Call [watch] with
+     * the same [playIntent] once the player exists.
+     */
+    fun trackSelector(context: Context, startSegments: Int, playIntent: PlayIntent): DefaultTrackSelector =
+        DefaultTrackSelector(context.applicationContext, SelectionFactory(startSegments, playIntent)).apply {
             setParameters(adaptiveAudio(parameters.buildUpon()).build())
         }
+
+    /**
+     * Whether the player is asked to play (its playWhenReady), readable from ExoPlayer's loading
+     * thread, where selections are updated. Kept current by [watch] on the player's own thread.
+     */
+    class PlayIntent {
+        @Volatile
+        var asked = false
+            internal set
+    }
+
+    /** Keeps [intent] equal to [player]'s playWhenReady (call on the player's application thread). */
+    fun watch(player: ExoPlayer, intent: PlayIntent) {
+        intent.asked = player.playWhenReady
+        player.addListener(object : Player.Listener {
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                intent.asked = playWhenReady
+            }
+        })
+    }
 
     /**
      * For a player built elsewhere (KotlinAudio's, standard mode), before it prepares anything:
@@ -93,7 +120,9 @@ internal object LightStart {
             return false
         }
         selector.setParameters(adaptiveAudio(selector.parameters.buildUpon()).build())
-        val installed = replaceFieldOfType(selector, ExoTrackSelection.Factory::class.java, SelectionFactory(startSegments))
+        val intent = PlayIntent()
+        watch(player, intent)
+        val installed = replaceFieldOfType(selector, ExoTrackSelection.Factory::class.java, SelectionFactory(startSegments, intent))
         Log.i(TAG, if (installed) "light_start installed" else "light_start factory_unavailable")
         return installed
     }
@@ -115,7 +144,10 @@ internal object LightStart {
     }
 
     /** ExoPlayer's default adaptive factory, whose selections start light. */
-    class SelectionFactory(private val startSegments: Int) : AdaptiveTrackSelection.Factory() {
+    class SelectionFactory(
+        private val startSegments: Int,
+        private val playIntent: PlayIntent
+    ) : AdaptiveTrackSelection.Factory() {
         override fun createAdaptiveTrackSelection(
             group: TrackGroup,
             tracks: IntArray,
@@ -124,7 +156,7 @@ internal object LightStart {
             adaptationCheckpoints: ImmutableList<AdaptiveTrackSelection.AdaptationCheckpoint>
         ): AdaptiveTrackSelection {
             val start = StartPhase(startSegments)
-            return Selection(group, tracks, type, StartMeter(bandwidthMeter, start), adaptationCheckpoints, start)
+            return Selection(group, tracks, type, StartMeter(bandwidthMeter, start), adaptationCheckpoints, start, playIntent)
         }
     }
 
@@ -136,7 +168,8 @@ internal object LightStart {
      * "Plays" = the position moved and is not negative. In the standard mode one ExoPlayer holds the
      * whole queue, and a next track that loads while the current one plays gets a negative period
      * position that rises with the current track (MediaPeriodHolder.toPeriodTime): that is a
-     * preload, which ends only by the segment count, as in the crossfade engines.
+     * preload, as is a track whose player is not asked to play ([playAsked] false). Only a preload
+     * ends by the segment count; a track being started ends when it plays.
      */
     class StartPhase(private val startSegments: Int) {
         @Volatile
@@ -145,7 +178,7 @@ internal object LightStart {
         private var firstPositionUs: Long? = null
 
         /** Returns why this call ended the start ("playing" or "segments"), or null. */
-        fun update(playbackPositionUs: Long, loadedSegments: Int): String? {
+        fun update(playbackPositionUs: Long, loadedSegments: Int, playAsked: Boolean): String? {
             if (!light) return null
             val first = firstPositionUs
             if (first == null) {
@@ -154,7 +187,8 @@ internal object LightStart {
                 return null
             }
             val plays = playbackPositionUs > first && playbackPositionUs >= 0
-            if (!plays && loadedSegments < startSegments) return null
+            val preload = !playAsked || playbackPositionUs < 0
+            if (!plays && !(preload && loadedSegments >= startSegments)) return null
             light = false
             return if (plays) "playing" else "segments"
         }
@@ -183,7 +217,8 @@ internal object LightStart {
         type: Int,
         meter: BandwidthMeter,
         adaptationCheckpoints: List<AdaptiveTrackSelection.AdaptationCheckpoint>,
-        private val start: StartPhase
+        private val start: StartPhase,
+        private val playIntent: PlayIntent
     ) : AdaptiveTrackSelection(
         group,
         tracks,
@@ -206,7 +241,7 @@ internal object LightStart {
             queue: MutableList<out MediaChunk>,
             mediaChunkIterators: Array<out MediaChunkIterator>
         ) {
-            start.update(playbackPositionUs, queue.size)?.let { reason ->
+            start.update(playbackPositionUs, queue.size, playIntent.asked)?.let { reason ->
                 // Same line as iOS's, so the bench can tell when each start ended.
                 Log.i(TAG, "light_start lifted reason=$reason segments=${queue.size} positionUs=$playbackPositionUs")
             }

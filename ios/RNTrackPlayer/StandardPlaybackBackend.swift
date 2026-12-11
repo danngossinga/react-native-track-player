@@ -996,6 +996,12 @@ final class IOSStandardLightStart {
     private func itemChanged(_ item: AVPlayerItem?) {
         guard let item = item else { return }
         if current?.watchedItem === item { return }
-        current = IOSLightStart(item: item, startSegments: startSegments(), log: log)
+        // SwiftAudioEx gives the AVPlayer a rate when its playWhenReady is set (applyAVPlayerRate).
+        current = IOSLightStart(
+            item: item,
+            startSegments: startSegments(),
+            playAsked: { [weak player = self.avPlayer] in (player?.rate ?? 0) > 0 },
+            log: log
+        )
     }
 }

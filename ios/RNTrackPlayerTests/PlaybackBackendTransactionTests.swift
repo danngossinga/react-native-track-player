@@ -2044,6 +2044,14 @@ final class OutputWarmUpTests: XCTestCase {
         XCTAssertFalse(phase.update(mediaRequests: 5, playing: true))
     }
 
+    func testAnItemBeingStartedStaysLightUntilItPlaysWhateverItAskedFor() {
+        var phase = LightStartPhase(startSegments: 2)
+        XCTAssertFalse(phase.update(mediaRequests: 3, playing: false, playAsked: true))
+        XCTAssertTrue(phase.light)
+        XCTAssertTrue(phase.update(mediaRequests: 3, playing: true, playAsked: true))
+        XCTAssertFalse(phase.light)
+    }
+
     func testAPreloadedItemStopsBeingLightAfterItsStartSegments() {
         var phase = LightStartPhase(startSegments: 2)
         XCTAssertFalse(phase.update(mediaRequests: 1, playing: false))
