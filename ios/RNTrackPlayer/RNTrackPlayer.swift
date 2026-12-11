@@ -2246,8 +2246,23 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     func playbackOrchestratorDidUpdateNowPlaying(_ orchestrator: IOSPlaybackOrchestrator) {
         guard playbackBackendAuthority.isAuthoritative(.pingPong, identity: orchestrator),
               orchestrator === playbackOrchestrator else { return }
-        updateNowPlayingForOrchestrator(orchestrator)
+        // A track start asks several times in a row (loading, track change, playing): they are
+        // merged into one update on the next main-queue turn, off the start's own path
+        // (time to sound, 2026-12-07: about 17.5 ms per play on the simulator), like Android.
+        if orchestratorNowPlayingUpdatePosted { return }
+        orchestratorNowPlayingUpdatePosted = true
+        DispatchQueue.main.async { [weak self, weak orchestrator] in
+            guard let self else { return }
+            self.orchestratorNowPlayingUpdatePosted = false
+            guard let orchestrator,
+                  self.playbackBackendAuthority.isAuthoritative(.pingPong, identity: orchestrator),
+                  orchestrator === self.playbackOrchestrator else { return }
+            self.updateNowPlayingForOrchestrator(orchestrator)
+        }
     }
+
+    /// Whether a merged Now Playing update is already queued (main queue only).
+    private var orchestratorNowPlayingUpdatePosted = false
 
     private func updateNowPlayingForOrchestrator(
         _ orchestrator: IOSPlaybackOrchestrator? = nil,
@@ -2268,15 +2283,23 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         if metadata["duration"] == nil, source.duration > 0 {
             metadata["duration"] = source.duration
         }
+        // Sent every time (nothing else is trusted to have kept it); the artwork comes from
+        // Metadata's cache instead of a new download.
         Metadata.update(for: sourcePlayer, with: metadata)
 
-        var nowPlayingInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-        nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = source.currentTime
+        // Through the same controller as the metadata above: its writes are applied in order on
+        // its own queue, and its dictionary is what it writes to the centre. A direct write to
+        // the centre could be overwritten by a later controller write without the rate (the
+        // artwork now comes from a cache, right after the metadata), leaving the lock screen
+        // with no playback rate after a resume.
+        var timing: [NowPlayingInfoKeyValue] = [
+            NowPlayingInfoProperty.elapsedPlaybackTime(source.currentTime),
+            NowPlayingInfoProperty.playbackRate(Double(source.nowPlayingPlaybackRate))
+        ]
         if source.duration > 0 {
-            nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = source.duration
+            timing.append(MediaItemProperty.duration(source.duration))
         }
-        nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = Double(source.nowPlayingPlaybackRate)
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
+        sourcePlayer.nowPlayingInfoController.set(keyValues: timing)
         IOSPlaybackLog.log("nowPlaying center index=\(index) elapsed=\(source.currentTime)")
     }
 }
