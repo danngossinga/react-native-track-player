@@ -124,6 +124,9 @@ export class TrackPlayerModule extends PlaylistPlayer {
     }
   }
 
+  // No output to warm in a browser (time to first sound, step 5b is native only).
+  public async setOutputWarm(_warm: boolean): Promise<void> {}
+
   public getPlayWhenReady(): boolean {
     return this.playWhenReady;
   }

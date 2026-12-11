@@ -1,3 +1,7 @@
+// New-architecture TurboModule binding of RNTrackPlayer, kept by hand. Codegen calls the
+// selectors it builds from src/NativeTrackPlayerModule.ts (name:param2:...:resolve:reject:); each
+// method below forwards to the Swift @objc selector of RNTrackPlayer.swift. A spec change must be
+// mirrored here and in the Android fallback JNI binding: `yarn test:native-spec-arity` checks both.
 #ifdef RCT_NEW_ARCH_ENABLED
 
 #import <Foundation/Foundation.h>
@@ -21,7 +25,7 @@
 - (void)load:(NSDictionary *)trackDict resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)remove:(NSArray *)objects resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)removeUpcomingTracks:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
-- (void)skip:(NSNumber *)trackIndex initialTime:(double)initialTime resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
+- (void)skip:(NSNumber *)trackIndex initialTime:(double)initialTime playWhenReady:(double)playWhenReady resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)skipToNext:(double)initialTime resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)skipToPrevious:(double)initialTime resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)reset:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
@@ -29,6 +33,7 @@
 - (void)pause:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)stop:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)setPlayWhenReady:(BOOL)playWhenReady resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
+- (void)setOutputWarm:(BOOL)warm resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)getPlayWhenReady:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)retry:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)seekTo:(double)time resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
@@ -124,9 +129,10 @@
   [self removeUpcomingTracks:resolve rejecter:reject];
 }
 
-- (void)skip:(double)trackIndex initialTime:(double)initialTime resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+// playWhenReady: -1 keeps the play intent, 0 loads paused, 1 plays as soon as ready (see the spec).
+- (void)skip:(double)trackIndex initialTime:(double)initialTime playWhenReady:(double)playWhenReady resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
-  [self skip:@(trackIndex) initialTime:initialTime resolver:resolve rejecter:reject];
+  [self skip:@(trackIndex) initialTime:initialTime playWhenReady:playWhenReady resolver:resolve rejecter:reject];
 }
 
 - (void)skipToNext:(double)initialTime resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
@@ -162,6 +168,11 @@
 - (void)setPlayWhenReady:(BOOL)playWhenReady resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
   [self setPlayWhenReady:playWhenReady resolver:resolve rejecter:reject];
+}
+
+- (void)setOutputWarm:(BOOL)warm resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+{
+  [self setOutputWarm:warm resolver:resolve rejecter:reject];
 }
 
 - (void)getPlayWhenReady:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject

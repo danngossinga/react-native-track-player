@@ -221,6 +221,61 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         try assertRemovalContract(pingPong: true, invalid: true)
     }
 
+    /// The shared SwiftAudioEx player used to receive the ping-pong queue, which made it
+    /// load the current track on its own muted AVPlayer (a second download of the
+    /// playlist, key and first segments). Every queue edit must now leave it empty, keep
+    /// SwiftAudioEx's bounds errors, and trim upcoming tracks after the track the
+    /// orchestrator plays.
+    func test_pingPongQueueEditsNeverLoadTheSharedPlayer() throws {
+        let url = try bundledAudioURL()
+        let tracks = ["ghost-a", "ghost-b", "ghost-c"].map {
+            makeTrack(id: $0, url: url, duration: 28.2)
+        }
+        try onMain {
+            let player = QueuedAudioPlayer()
+            let orchestrator = IOSPlaybackOrchestrator()
+            let backend = PingPongPlaybackBackend(
+                player: player, orchestrator: orchestrator,
+                transitionGenerationSidecar: PlaybackTransitionGenerationSidecar(),
+                onCommitted: { _, _ in }, onActivated: { _ in },
+                onDisposed: { _, _ in }, initiallyAuthoritative: true,
+                incomingQueueProvider: { [] }
+            )
+            defer { try? backend.dispose() }
+            let ids = { backend.queue.map(playbackBackendTrackID) }
+
+            try backend.replaceQueue([tracks[0], tracks[2]])
+            try backend.add([tracks[1]], at: 1)
+            XCTAssertEqual(ids(), ["ghost-a", "ghost-b", "ghost-c"])
+            // No active track yet (queue set, never played): nothing is upcoming.
+            XCTAssertEqual(orchestrator.currentIndex, -1)
+            backend.removeUpcomingTracks()
+            XCTAssertEqual(ids(), ["ghost-a", "ghost-b", "ghost-c"])
+            XCTAssertThrowsError(try backend.add([tracks[0]], at: 4))
+            XCTAssertThrowsError(try backend.add([tracks[0]], at: -1))
+            try backend.move(from: 0, to: 9)
+            XCTAssertEqual(ids(), ["ghost-b", "ghost-c", "ghost-a"])
+            XCTAssertThrowsError(try backend.move(from: 3, to: 0))
+            XCTAssertThrowsError(try backend.move(from: 0, to: -1))
+            XCTAssertEqual(ids(), ["ghost-b", "ghost-c", "ghost-a"])
+
+            orchestrator.replaceQueue(backend.queue, currentIndex: 1)
+            backend.removeUpcomingTracks()
+            XCTAssertEqual(ids(), ["ghost-b", "ghost-c"])
+            XCTAssertEqual(orchestrator.queueSnapshot.map(playbackBackendTrackID), ids())
+            // Stopped: the orchestrator drops its index but keeps the queue.
+            backend.stop()
+            XCTAssertEqual(orchestrator.currentIndex, -1)
+            backend.removeUpcomingTracks()
+            XCTAssertEqual(ids(), ["ghost-b", "ghost-c"])
+
+            XCTAssertTrue(player.items.isEmpty, "The shared player must never hold the ping-pong queue")
+            XCTAssertNil(player.currentItem, "The shared player must never load a ping-pong track")
+            backend.clearQueue()
+            XCTAssertTrue(ids().isEmpty)
+        }
+    }
+
     private func assertRemovalContract(pingPong: Bool, invalid: Bool) throws {
         let url = try bundledAudioURL()
         let tracks = ["removal-a", "removal-b", "removal-c"].map {
@@ -228,7 +283,9 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         }
         try onMain {
             let player = QueuedAudioPlayer()
-            try player.add(items: tracks)
+            // Ping-pong keeps its queue only in the orchestrator; the shared player
+            // must stay empty so it never loads a silent duplicate of the track.
+            if !pingPong { try player.add(items: tracks) }
             let backend: IOSPlaybackBackendRouting
             if pingPong {
                 let orchestrator = IOSPlaybackOrchestrator()
@@ -238,7 +295,7 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
                     transitionGenerationSidecar: PlaybackTransitionGenerationSidecar(),
                     onCommitted: { _, _ in }, onActivated: { _ in },
                     onDisposed: { _, _ in }, initiallyAuthoritative: true,
-                    queueProvider: { player.items.compactMap { $0 as? Track } }
+                    incomingQueueProvider: { player.items.compactMap { $0 as? Track } }
                 )
             } else {
                 backend = StandardPlaybackBackend(
@@ -266,7 +323,11 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
                 try backend.remove(at: [])
                 XCTAssertEqual(backend.queue.map(playbackBackendTrackID), ["removal-a", "removal-c"])
             }
-            XCTAssertEqual(player.items.compactMap { $0 as? Track }.map(playbackBackendTrackID), backend.queue.map(playbackBackendTrackID))
+            if pingPong {
+                XCTAssertTrue(player.items.isEmpty, "Ping-pong must not mirror its queue into the shared player")
+            } else {
+                XCTAssertEqual(player.items.compactMap { $0 as? Track }.map(playbackBackendTrackID), backend.queue.map(playbackBackendTrackID))
+            }
             XCTAssertFalse(backend.publicPlayWhenReady)
         }
     }
@@ -997,7 +1058,7 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
                 onCommitted: { _, _ in },
                 onActivated: { _ in },
                 onDisposed: { _, _ in },
-                queueProvider: { [track] }
+                incomingQueueProvider: { [track] }
             )
 
             do {
@@ -1050,7 +1111,7 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
             onActivated: { _ in canonicalResumeCount += 1 },
             onDisposed: { _, _ in },
             initiallyAuthoritative: true,
-            queueProvider: { [track] }
+            incomingQueueProvider: { [track] }
         )
         orchestrator.replaceQueue([track], currentIndex: 0)
         orchestrator.delegate = delegate
@@ -1461,6 +1522,65 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertEqual(orchestrator.activeRestartCount, 1)
         XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore)
         XCTAssertEqual(orchestrator.currentIndex, 1)
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+    }
+
+    func test_skipAskedToPlayStartsTheSongWithoutASeparatePlay() throws {
+        // Time to sound (2026-12-07): the app skipped, waited, then called play(); the skip now
+        // carries the play intent, so the song starts as soon as it is ready.
+        let url = try bundledAudioURL()
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        orchestrator.replaceQueue([makeTrack(id: "play-intent-0", url: url, duration: 28.2)], currentIndex: 0)
+        XCTAssertFalse(orchestrator.playWhenReady)
+        let started = expectation(description: "skip asked to play")
+        orchestrator.skip(to: 0, playWhenReady: true) { result in
+            if case .failure(let error) = result { XCTFail("Skip failed: \(error)") }
+            started.fulfill()
+        }
+        wait(for: [started], timeout: 10)
+        XCTAssertTrue(orchestrator.playWhenReady)
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+
+        // Asked to load paused: the song already playing stops.
+        let paused = expectation(description: "skip asked to load paused")
+        orchestrator.skip(to: 0, playWhenReady: false) { result in
+            if case .failure(let error) = result { XCTFail("Skip failed: \(error)") }
+            paused.fulfill()
+        }
+        wait(for: [paused], timeout: 10)
+        XCTAssertFalse(orchestrator.playWhenReady)
+        XCTAssertEqual(orchestrator.state, .paused)
+        XCTAssertEqual(orchestrator.activeRestartCount, 1)
+        XCTAssertFalse(orchestrator.isActiveEnginePlaying)
+    }
+
+    func test_skipAskedToPlayAPausedHeldSongReloadsItAndSetsTheIntentAtOnce() throws {
+        // A paused item may have lived through a system event: a skip asked to play it reloads it,
+        // like play(), instead of starting it as it is. The intent is set from the skip's start.
+        let url = try bundledAudioURL()
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        orchestrator.replaceQueue([makeTrack(id: "play-intent-paused-0", url: url, duration: 28.2)], currentIndex: 0)
+        let playing = expectation(description: "song playing")
+        orchestrator.play { _ in playing.fulfill() }
+        wait(for: [playing], timeout: 10)
+        orchestrator.pause()
+        orchestrator.checkpointForSystemEvent("audioRouteChange")
+        let loadsBefore = orchestrator.activeLoadCount
+        let restartsBefore = orchestrator.activeRestartCount
+
+        let started = expectation(description: "skip asked to play the paused song")
+        orchestrator.skip(to: 0, playWhenReady: true) { result in
+            if case .failure(let error) = result { XCTFail("Skip failed: \(error)") }
+            started.fulfill()
+        }
+        XCTAssertTrue(orchestrator.playWhenReady, "The intent holds from the skip's start, as on Android")
+        wait(for: [started], timeout: 10)
+        XCTAssertEqual(orchestrator.activeRestartCount, restartsBefore)
+        XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore + 1, "The paused item is reloaded, as play() does")
         XCTAssertEqual(orchestrator.state, .playingSingle)
     }
 
@@ -2145,7 +2265,7 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
                     trace.append("pingPong.activated")
                 },
                 onDisposed: { _, _ in trace.append("pingPong.disposed") },
-                queueProvider: { [] }
+                incomingQueueProvider: { [] }
             )
         }
         let facade = PlaybackBackendFacade(initial: initial, factory: factory, authority: authority)
@@ -2190,7 +2310,7 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
             onCommitted: { _, _ in committedCount += 1 },
             onActivated: { _ in activatedCount += 1 },
             onDisposed: { _, _ in disposedCount += 1 },
-            queueProvider: { [] }
+            incomingQueueProvider: { [] }
         )
 
         XCTAssertNil(orchestrator.delegate)

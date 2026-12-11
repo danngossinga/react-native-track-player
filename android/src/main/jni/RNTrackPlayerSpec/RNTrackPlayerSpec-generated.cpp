@@ -1,3 +1,8 @@
+// Fallback JNI binding of the TrackPlayer TurboModule, kept BY HAND despite its name.
+// android/build.gradle copies it into build/generated when React Native codegen has not produced
+// one. Each method's JNI signature and argument count must follow src/NativeTrackPlayerModule.ts
+// and MusicModule.kt; a mismatch makes the call fail on the phone before any player code runs.
+// `yarn test:native-spec-arity` checks it against the spec.
 #include "RNTrackPlayerSpec.h"
 
 namespace facebook::react {
@@ -39,7 +44,7 @@ TRACK_PLAYER_PROMISE_METHOD(load, "(Lcom/facebook/react/bridge/ReadableMap;Lcom/
 TRACK_PLAYER_PROMISE_METHOD(move, "(DDLcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(remove, "(Lcom/facebook/react/bridge/ReadableArray;Lcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(removeUpcomingTracks, "(Lcom/facebook/react/bridge/Promise;)V")
-TRACK_PLAYER_PROMISE_METHOD(skip, "(DDLcom/facebook/react/bridge/Promise;)V")
+TRACK_PLAYER_PROMISE_METHOD(skip, "(DDDLcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(skipToNext, "(DLcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(skipToPrevious, "(DLcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(reset, "(Lcom/facebook/react/bridge/Promise;)V")
@@ -47,6 +52,7 @@ TRACK_PLAYER_PROMISE_METHOD(play, "(Lcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(pause, "(Lcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(stop, "(Lcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(setPlayWhenReady, "(ZLcom/facebook/react/bridge/Promise;)V")
+TRACK_PLAYER_PROMISE_METHOD(setOutputWarm, "(ZLcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(getPlayWhenReady, "(Lcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(retry, "(Lcom/facebook/react/bridge/Promise;)V")
 TRACK_PLAYER_PROMISE_METHOD(seekTo, "(DLcom/facebook/react/bridge/Promise;)V")
@@ -90,7 +96,7 @@ NativeTrackPlayerModuleSpecJSI::NativeTrackPlayerModuleSpecJSI(
   methodMap_["move"] = MethodMetadata {2, __hostFunction_NativeTrackPlayerModuleSpecJSI_move};
   methodMap_["remove"] = MethodMetadata {1, __hostFunction_NativeTrackPlayerModuleSpecJSI_remove};
   methodMap_["removeUpcomingTracks"] = MethodMetadata {0, __hostFunction_NativeTrackPlayerModuleSpecJSI_removeUpcomingTracks};
-  methodMap_["skip"] = MethodMetadata {2, __hostFunction_NativeTrackPlayerModuleSpecJSI_skip};
+  methodMap_["skip"] = MethodMetadata {3, __hostFunction_NativeTrackPlayerModuleSpecJSI_skip};
   methodMap_["skipToNext"] = MethodMetadata {1, __hostFunction_NativeTrackPlayerModuleSpecJSI_skipToNext};
   methodMap_["skipToPrevious"] = MethodMetadata {1, __hostFunction_NativeTrackPlayerModuleSpecJSI_skipToPrevious};
   methodMap_["reset"] = MethodMetadata {0, __hostFunction_NativeTrackPlayerModuleSpecJSI_reset};
@@ -98,6 +104,7 @@ NativeTrackPlayerModuleSpecJSI::NativeTrackPlayerModuleSpecJSI(
   methodMap_["pause"] = MethodMetadata {0, __hostFunction_NativeTrackPlayerModuleSpecJSI_pause};
   methodMap_["stop"] = MethodMetadata {0, __hostFunction_NativeTrackPlayerModuleSpecJSI_stop};
   methodMap_["setPlayWhenReady"] = MethodMetadata {1, __hostFunction_NativeTrackPlayerModuleSpecJSI_setPlayWhenReady};
+  methodMap_["setOutputWarm"] = MethodMetadata {1, __hostFunction_NativeTrackPlayerModuleSpecJSI_setOutputWarm};
   methodMap_["getPlayWhenReady"] = MethodMetadata {0, __hostFunction_NativeTrackPlayerModuleSpecJSI_getPlayWhenReady};
   methodMap_["retry"] = MethodMetadata {0, __hostFunction_NativeTrackPlayerModuleSpecJSI_retry};
   methodMap_["seekTo"] = MethodMetadata {1, __hostFunction_NativeTrackPlayerModuleSpecJSI_seekTo};

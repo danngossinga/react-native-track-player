@@ -1949,7 +1949,7 @@ class PlaybackBackendTransactionTest {
         override fun replaceQueue(items: List<TrackAudioItem>) = Unit
         override fun clearQueue() = Unit
         override suspend fun load(item: TrackAudioItem) = Unit
-        override suspend fun skip(index: Int) = Unit
+        override suspend fun skip(index: Int, playWhenReady: Boolean?) = Unit
         override suspend fun skipToNext() = Unit
         override suspend fun skipToPrevious() = Unit
         override suspend fun seekBy(offsetMs: Long) = Unit

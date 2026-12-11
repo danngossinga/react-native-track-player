@@ -8,6 +8,8 @@ import android.net.Uri
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.support.v4.media.RatingCompat
 import androidx.annotation.MainThread
@@ -16,6 +18,7 @@ import androidx.core.app.NotificationCompat.PRIORITY_LOW
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import com.doublesymmetry.kotlinaudio.models.*
 import com.doublesymmetry.kotlinaudio.models.NotificationButton.*
+import com.doublesymmetry.kotlinaudio.players.KotlinAudioExoPlayerAccess
 import com.doublesymmetry.kotlinaudio.players.QueuedAudioPlayer
 import com.doublesymmetry.trackplayer.R as TrackPlayerR
 import com.doublesymmetry.trackplayer.extensions.NumberExt.Companion.toMilliseconds
@@ -71,6 +74,9 @@ class MusicService : HeadlessJsTaskService() {
     // The crossfade engines' start buffer (playBuffer option, setup only, as on iOS); ExoPlayer's
     // default 2.5 s until setupPlayer sets it.
     private var orchestratorPlayBufferMs: Int = DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS
+    // How many start segments of a new track come in its lightest quality, both modes
+    // (lightStartSegments option, setup only, as on iOS; LightStart.kt).
+    private var lightStartSegments: Int = LightStart.DEFAULT_START_SEGMENTS
     private var playbackBackendFacade: PlaybackBackendFacade? = null
     private var orchestratedMediaSurface: AndroidOrchestratedMediaSurface? = null
     private val playbackControlOwnerRegistry = PlaybackControlOwnerRegistry()
@@ -86,6 +92,39 @@ class MusicService : HeadlessJsTaskService() {
     private val playStartTimeout = TimeoutSetting(DEFAULT_PLAY_START_TIMEOUT_MS)
     /** The standard backend's wait for a seek (`standardSeekTimeoutMs`), read at every seek. */
     private val standardSeekTimeout = TimeoutSetting(DEFAULT_STANDARD_SEEK_TIMEOUT_MS)
+    /** The longest the output stays warm when nobody stops it (`outputWarmUpMaxMs`). */
+    private val outputWarmUpMaxHold = TimeoutSetting(DEFAULT_OUTPUT_WARM_UP_MAX_MS)
+    /** The output warm-up's own thread (OutputWarmUp): its track starts and stops there. */
+    private val outputWarmUpThread: HandlerThread by lazy {
+        HandlerThread("rntp-output-warm-up").apply { start() }
+    }
+    private val outputWarmUpHandler: Handler by lazy { Handler(outputWarmUpThread.looper) }
+    /** Set by onDestroy: the warm-up's thread is gone, nothing more goes to it. */
+    private var outputWarmUpClosed = false
+    /**
+     * Silence on the output while a finger is on a song (time to first sound, step 5b;
+     * OutputWarmUp). Created at first use; its AudioTrack opens only on a press. It takes a
+     * transient audio focus (on main, at the press) only when the player handles it
+     * (`autoHandleInterruptions`), as playing does. Kept as a Lazy so the playing publication and
+     * onDestroy can skip it (and its thread) in an app that never warmed.
+     */
+    private val outputWarmUpLazy: Lazy<OutputWarmUp> = lazy {
+        OutputWarmUp(
+            AudioTrackSilentOutput(
+                this,
+                outputWarmUpHandler,
+                takesFocus = { orchestratorHandlesAudioFocus },
+                // The player (or another app) took the focus: the warm-up gave it back and keeps
+                // its silence until the player's own output plays (emit), the finger leaves, or
+                // the maximum hold. Stopping here would let the output go cold before the
+                // player's AudioTrack opens (its focus request comes first).
+                onFocusLost = { androidXfadeLog("output_warm_up focus_given_back") }
+            ),
+            OutputWarmUp.handlerScheduler(outputWarmUpHandler),
+            execute = OutputWarmUp.handlerExecutor(outputWarmUpHandler)
+        )
+    }
+    private val outputWarmUp: OutputWarmUp by outputWarmUpLazy
     private var latestNotificationConfig: NotificationConfig? = null
     private var latestOrchestratedMediaSurfaceConfig: AndroidOrchestratedMediaSurfaceConfig? = null
     private var automaticallyUpdateNotificationMetadata = true
@@ -244,6 +283,10 @@ class MusicService : HeadlessJsTaskService() {
         }
         startTask(getTaskConfig(intent))
         startAndStopEmptyNotificationToAvoidANR()
+        // That workaround leaves the foreground: the media surface, which only sends what changed,
+        // must send its notification and foreground state again.
+        orchestratedMediaSurface?.forgetSent()
+        refreshOrchestratedMediaSurface(reason = "start-command")
         return START_STICKY
     }
 
@@ -302,6 +345,7 @@ class MusicService : HeadlessJsTaskService() {
             audioContentType = orchestratorAudioContentType,
             handleAudioFocus = orchestratorHandlesAudioFocus,
             playBufferMs = orchestratorPlayBufferMs,
+            lightStartSegments = lightStartSegments,
             delegate = object : AndroidPlaybackOrchestratorDelegate {
                 override fun onPlaybackStateChanged(state: AudioPlayerState) {
                     if (!isAuthoritative()) return
@@ -593,8 +637,17 @@ class MusicService : HeadlessJsTaskService() {
         crossfadeEnabled = playerOptions?.getBoolean(CROSSFADE_KEY, false) ?: false
         automaticallyUpdateNotificationMetadata = playerOptions?.getBoolean(AUTO_UPDATE_METADATA, true) ?: true
 
+        if (playerOptions?.containsKey(LIGHT_START_SEGMENTS_KEY) == true) {
+            playerOptions.getDouble(LIGHT_START_SEGMENTS_KEY).toInt().takeIf { it >= 1 }
+                ?.let { lightStartSegments = it }
+        }
+        val startSegments = lightStartSegments
+
         standardPlayerFactory = {
-            QueuedAudioPlayer(this@MusicService, playerConfig, bufferConfig, cacheConfig)
+            QueuedAudioPlayer(this@MusicService, playerConfig, bufferConfig, cacheConfig).also {
+                // Every new track starts on its lightest quality, then climbs (LightStart.kt).
+                LightStart.applyTo(KotlinAudioExoPlayerAccess.exoPlayerOf(it), startSegments)
+            }
         }
         orchestratorAudioContentType = playerConfig.audioContentType.toExoAudioContentType()
         orchestratorHandlesAudioFocus = handleAudioFocus
@@ -622,7 +675,7 @@ class MusicService : HeadlessJsTaskService() {
 
     /**
      * Takes the valid timeouts (`prepareTimeoutMs`, `playStartTimeoutMs`, `standardReadyTimeoutMs`,
-     * `standardSeekTimeoutMs`) from setup or update options; any other value is ignored, and one
+     * `standardSeekTimeoutMs`, `outputWarmUpMaxMs`) from setup or update options; any other value is ignored, and one
      * left out keeps its current value.
      */
     private fun applyTimeouts(options: Bundle?) {
@@ -630,6 +683,7 @@ class MusicService : HeadlessJsTaskService() {
         applyTimeout(options, PLAY_START_TIMEOUT_KEY, playStartTimeout)
         applyTimeout(options, STANDARD_READY_TIMEOUT_KEY, standardReadyTimeout)
         applyTimeout(options, STANDARD_SEEK_TIMEOUT_KEY, standardSeekTimeout)
+        applyTimeout(options, OUTPUT_WARM_UP_MAX_KEY, outputWarmUpMaxHold)
     }
 
     private fun applyTimeout(options: Bundle?, key: String, setting: TimeoutSetting) {
@@ -947,6 +1001,43 @@ class MusicService : HeadlessJsTaskService() {
         }
     }
 
+    /**
+     * Time to first sound, step 5b: [warm] true while a finger is on a song (the app plays it on
+     * release), false when the finger left without playing. Warming starts silence on the output
+     * ([OutputWarmUp]) unless the player means to play ([outputWarmUpWanted]: its output runs or is
+     * about to, and the warm-up's focus would pause it); it ends by itself when the player plays
+     * (see [emit]) or after `outputWarmUpMaxMs`; when the player takes the focus, the warm-up gives
+     * the focus back but keeps its silence until then. iOS:
+     * RNTrackPlayer.setOutputWarm.
+     */
+    @MainThread
+    suspend fun setOutputWarm(warm: Boolean) {
+        if (!warm) {
+            if (!outputWarmUpClosed) outputWarmUp.release()
+            return
+        }
+        if (!playerAllowsOutputWarmUp() || outputWarmUpClosed) return
+        // The focus is taken here, on main, before any later play command can take it; opening
+        // the track runs on the warm-up's thread (OutputWarmUp), since on main it would delay the
+        // play command that follows a short tap.
+        outputWarmUp.request(outputWarmUpMaxHold.milliseconds)
+        // A play may have run while the player's state was read (a suspension): the warm-up's
+        // focus would then come after the player's, so it gives way at once.
+        if (!playerAllowsOutputWarmUp()) outputWarmUp.release("player_play_intent")
+    }
+
+    private suspend fun playerAllowsOutputWarmUp(): Boolean {
+        val snapshot = runCatching { getPlaybackBackendReadSnapshot() }.getOrNull() ?: return false
+        val state = snapshot.playbackState
+        return outputWarmUpWanted(
+            playWhenReady = snapshot.playWhenReady,
+            playing = state == AudioPlayerState.PLAYING,
+            settling = state == AudioPlayerState.LOADING ||
+                state == AudioPlayerState.BUFFERING ||
+                state == AudioPlayerState.READY
+        )
+    }
+
     @MainThread
     suspend fun setPlayWhenReady(value: Boolean) {
         withActivePlaybackBackend { backend ->
@@ -988,9 +1079,9 @@ class MusicService : HeadlessJsTaskService() {
     }
 
     @MainThread
-    suspend fun skip(index: Int) {
+    suspend fun skip(index: Int, playWhenReady: Boolean? = null) {
         withActivePlaybackBackend { backend ->
-            backend.skip(index)
+            backend.skip(index, playWhenReady)
             if (backend.type == PlaybackBackendType.PING_PONG) {
                 refreshOrchestratedMediaSurface(reason = "skip")
             }
@@ -1552,6 +1643,13 @@ class MusicService : HeadlessJsTaskService() {
 
     @MainThread
     private fun emit(event: String, data: Bundle? = null) {
+        // Output warm-up (step 5b): it ends once the player itself plays, whose output now runs.
+        // Every state publication passes here.
+        if (event == MusicEvents.PLAYBACK_STATE && data?.getString(STATE_KEY) == com.doublesymmetry.trackplayer.model.State.Playing.state &&
+            outputWarmUpLazy.isInitialized() && !outputWarmUpClosed
+        ) {
+            outputWarmUp.release("player_playing")
+        }
         val intent = Intent(MusicEvents.EVENT_INTENT).apply {
             putExtra("event", event)
             data?.let { putExtra("data", it) }
@@ -1605,6 +1703,12 @@ class MusicService : HeadlessJsTaskService() {
     @MainThread
     override fun onDestroy() {
         super.onDestroy()
+        if (outputWarmUpLazy.isInitialized() && !outputWarmUpClosed) {
+            outputWarmUpClosed = true
+            outputWarmUp.release("service_destroyed")
+            // Its last work (the release above) runs, then the thread ends.
+            outputWarmUpThread.quitSafely()
+        }
         allPlayers().forEach { it.destroy() }
         playbackOrchestrator?.release()
         playbackOrchestrator = null
@@ -1636,6 +1740,7 @@ class MusicService : HeadlessJsTaskService() {
         const val MIN_BUFFER_KEY = "minBuffer"
         const val MAX_BUFFER_KEY = "maxBuffer"
         const val PLAY_BUFFER_KEY = "playBuffer"
+        const val LIGHT_START_SEGMENTS_KEY = "lightStartSegments"
         const val BACK_BUFFER_KEY = "backBuffer"
 
         const val FORWARD_JUMP_INTERVAL_KEY = "forwardJumpInterval"

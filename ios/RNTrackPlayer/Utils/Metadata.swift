@@ -12,9 +12,27 @@ import SwiftAudioEx
 
 struct Metadata {
     private static var currentImageTask: URLSessionDataTask?
+    // The last artwork downloaded, by address. Now Playing is updated many times per song (each
+    // state change, each second while playing): each update used to download the artwork again
+    // (time to sound, 2026-12-07). A failed download is not kept, so the next update retries,
+    // like Android. Guarded by `artworkLock`: callers run on the main and the module queues, and
+    // downloads finish on URLSession's queue.
+    private static let artworkLock = NSLock()
+    private static var cachedArtworkURL: URL?
+    private static var cachedArtwork: MPMediaItemArtwork?
+    // The address being downloaded: an update for the same address lets that download finish
+    // instead of restarting it (like Android), so a slow cover still arrives. Under `artworkLock`.
+    private static var loadingArtworkURL: URL?
 
     static func update(for player: AudioPlayer, with metadata: [String: Any]) {
-        currentImageTask?.cancel()
+        let wantedURL = MediaURL(object: metadata["artwork"])?.value
+        artworkLock.lock()
+        let keepsLoad = wantedURL != nil && wantedURL == loadingArtworkURL
+        if !keepsLoad {
+            currentImageTask?.cancel()
+            loadingArtworkURL = nil
+        }
+        artworkLock.unlock()
         var ret: [NowPlayingInfoKeyValue] = []
         
         if let title = metadata["title"] as? String {
@@ -44,16 +62,40 @@ struct Metadata {
         player.nowPlayingInfoController.set(keyValues: ret)
         
         if let artworkURL = MediaURL(object: metadata["artwork"]) {
-            currentImageTask = URLSession.shared.dataTask(with: artworkURL.value, completionHandler: { [weak player] (data, _, error) in
-                if let data = data, let image = UIImage(data: data), error == nil {
-                    let artwork = MPMediaItemArtwork(boundsSize: image.size, requestHandler: { (size) -> UIImage in
+            let url = artworkURL.value
+            artworkLock.lock()
+            let cached = cachedArtworkURL == url ? cachedArtwork : nil
+            artworkLock.unlock()
+            if let cached {
+                player.nowPlayingInfoController.set(keyValue: MediaItemProperty.artwork(cached))
+                return
+            }
+            if keepsLoad { return }
+            // Another song's cover must not stay while this one loads (Android shows none either).
+            player.nowPlayingInfoController.set(keyValue: MediaItemProperty.artwork(nil))
+            let task = URLSession.shared.dataTask(with: url, completionHandler: { [weak player] (data, _, error) in
+                artworkLock.lock()
+                // A download for an address no longer wanted (cancelled late) shows nothing.
+                let stillWanted = loadingArtworkURL == url
+                if stillWanted { loadingArtworkURL = nil }
+                var artwork: MPMediaItemArtwork?
+                if stillWanted, let data = data, let image = UIImage(data: data), error == nil {
+                    artwork = MPMediaItemArtwork(boundsSize: image.size, requestHandler: { (size) -> UIImage in
                         return image
                     })
+                    cachedArtworkURL = url
+                    cachedArtwork = artwork
+                }
+                artworkLock.unlock()
+                if let artwork {
                     player?.nowPlayingInfoController.set(keyValue: MediaItemProperty.artwork(artwork))
                 }
             })
-            
-            currentImageTask?.resume()
+            artworkLock.lock()
+            loadingArtworkURL = url
+            currentImageTask = task
+            artworkLock.unlock()
+            task.resume()
         } else {
             player.nowPlayingInfoController.set(keyValue: MediaItemProperty.artwork(nil))
         }
