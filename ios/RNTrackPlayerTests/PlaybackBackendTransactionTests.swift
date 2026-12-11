@@ -2066,6 +2066,17 @@ final class OutputWarmUpTests: XCTestCase {
         XCTAssertFalse(start.isLight)
     }
 
+    func testADroppedLightStartLeavesTheItemUncapped() {
+        let item = AVPlayerItem(url: URL(string: "https://example.invalid/master.m3u8")!)
+        var lines: [String] = []
+        var start: IOSLightStart? = IOSLightStart(item: item, startSegments: 2) { lines.append($0) }
+        XCTAssertNotNil(start)
+        XCTAssertEqual(item.preferredPeakBitRate, IOSLightStart.startPeakBitRate)
+        start = nil
+        XCTAssertEqual(item.preferredPeakBitRate, 0)
+        XCTAssertEqual(lines, ["light_start lifted reason=dropped"])
+    }
+
     func testTheStandardModeFindsAnAVPlayerKeptPrivateTheSwiftAudioExWay() {
         // Same shape as SwiftAudioEx 1.1.0: a subclass of the player whose base class holds a
         // `wrapper`, which holds a private `avPlayer`. The app logs light_start player_unavailable

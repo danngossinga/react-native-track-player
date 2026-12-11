@@ -1148,7 +1148,10 @@ final class IOSLightStart {
         loadObservation?.invalidate()
         // Dropped while still light (backend disposed, item replaced): never leave an item that may
         // still play capped at the lightest quality.
-        if phase.light { item?.preferredPeakBitRate = 0 }
+        if phase.light, let item = item {
+            item.preferredPeakBitRate = 0
+            log("light_start lifted reason=dropped")
+        }
     }
 
     var isLight: Bool { phase.light }
@@ -1168,7 +1171,7 @@ final class IOSLightStart {
         loadObservation?.invalidate()
         loadObservation = nil
         item.preferredPeakBitRate = 0
-        log("light_start lifted playing=\(playing) mediaRequests=\(requests)")
+        log("light_start lifted reason=\(playing ? "playing" : "segments") segments=\(requests)")
     }
 
     /// The AVPlayer inside a SwiftAudioEx 1.1.0 AudioPlayer (standard mode, IOSStandardLightStart):

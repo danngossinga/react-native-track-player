@@ -144,16 +144,19 @@ internal object LightStart {
             private set
         private var firstPositionUs: Long? = null
 
-        fun update(playbackPositionUs: Long, loadedSegments: Int) {
-            if (!light) return
+        /** Returns why this call ended the start ("playing" or "segments"), or null. */
+        fun update(playbackPositionUs: Long, loadedSegments: Int): String? {
+            if (!light) return null
             val first = firstPositionUs
             if (first == null) {
                 firstPositionUs = playbackPositionUs
                 if (loadedSegments > 0) light = false
-                return
+                return null
             }
             val plays = playbackPositionUs > first && playbackPositionUs >= 0
-            if (plays || loadedSegments >= startSegments) light = false
+            if (!plays && loadedSegments < startSegments) return null
+            light = false
+            return if (plays) "playing" else "segments"
         }
     }
 
@@ -203,7 +206,10 @@ internal object LightStart {
             queue: MutableList<out MediaChunk>,
             mediaChunkIterators: Array<out MediaChunkIterator>
         ) {
-            start.update(playbackPositionUs, queue.size)
+            start.update(playbackPositionUs, queue.size)?.let { reason ->
+                // Same line as iOS's, so the bench can tell when each start ended.
+                Log.i(TAG, "light_start lifted reason=$reason segments=${queue.size} positionUs=$playbackPositionUs")
+            }
             super.updateSelectedTrack(playbackPositionUs, bufferedDurationUs, availableDurationUs, queue, mediaChunkIterators)
         }
     }
