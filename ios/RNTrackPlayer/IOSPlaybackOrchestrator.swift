@@ -138,9 +138,38 @@ final class IOSPlaybackOrchestrator {
             engineB.playBufferSeconds = playBufferSeconds
         }
     }
+    /// How many start segments of a new item come in its lightest quality (`lightStartSegments`);
+    /// both engines read it at every load.
+    var lightStartSegments: () -> Int = { lightStartSegmentsDefault } {
+        didSet {
+            engineA.lightStartSegments = lightStartSegments
+            engineB.lightStartSegments = lightStartSegments
+        }
+    }
     private var activeEngine: IOSCrossfadeEngine
     private var standbyEngine: IOSCrossfadeEngine
-    private var queue: [Track] = []
+    /// The ping-pong queue. It is the only store of that queue: the backend no longer
+    /// mirrors it in SwiftAudioEx's `QueuedAudioPlayer`, because adding items there made
+    /// that player load the first track on its own AVPlayer (a silent duplicate that
+    /// fetched the playlist, key and first segments a second time). Commands mutate it
+    /// on the backend admission queue while event handlers read it on the main thread,
+    /// so every change is copied into `queueSnapshot` under a lock.
+    private var queue: [Track] = [] {
+        didSet {
+            queueSnapshotLock.lock()
+            publishedQueue = queue
+            queueSnapshotLock.unlock()
+        }
+    }
+    private let queueSnapshotLock = NSLock()
+    private var publishedQueue: [Track] = []
+
+    /// A copy of the queue that any thread may read (see `queue`).
+    var queueSnapshot: [Track] {
+        queueSnapshotLock.lock()
+        defer { queueSnapshotLock.unlock() }
+        return publishedQueue
+    }
     private var runId = 0
     private var crossfadeContext: IOSCrossfadeContext?
     private var scheduledCrossfade: IOSScheduledCrossfade?

@@ -12,6 +12,7 @@ import com.google.android.exoplayer2.ExoPlayer
 import com.google.android.exoplayer2.MediaItem
 import com.google.android.exoplayer2.MediaMetadata
 import com.google.android.exoplayer2.Player
+import com.google.android.exoplayer2.analytics.AnalyticsListener
 import com.google.android.exoplayer2.audio.AudioAttributes
 import com.google.android.exoplayer2.source.DefaultMediaSourceFactory
 import com.google.android.exoplayer2.upstream.DefaultDataSource
@@ -122,7 +123,8 @@ internal class AndroidCrossfadeEngine(
     override val name: String,
     audioContentType: Int,
     handleAudioFocus: Boolean,
-    playBufferMs: Int = DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS
+    playBufferMs: Int = DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
+    lightStartSegments: Int = LightStart.DEFAULT_START_SEGMENTS
 ) : AndroidCrossfadeEnginePort {
     private val httpDataSourceFactory = DefaultHttpDataSource.Factory()
     private val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
@@ -131,12 +133,17 @@ internal class AndroidCrossfadeEngine(
     private var preparedTrackKey: String? = null
     private var operationGeneration = 0L
     private val playStartGate = PlayStartGate(nowMs = { SystemClock.elapsedRealtime() })
+    // Tells this engine's light start whether its track is being started or preloaded (LightStart.kt).
+    private val lightStartPlayIntent = LightStart.PlayIntent()
 
     val player: ExoPlayer = ExoPlayer.Builder(context)
         .setMediaSourceFactory(mediaSourceFactory)
         .setLoadControl(crossfadeLoadControl(playBufferMs))
+        // Every new track starts on its lightest quality, then climbs (LightStart.kt).
+        .setTrackSelector(LightStart.trackSelector(context, lightStartSegments, lightStartPlayIntent))
         .build()
         .apply {
+            LightStart.watch(this, lightStartPlayIntent)
             volume = 0f
             playWhenReady = false
             setAudioAttributes(
@@ -146,6 +153,27 @@ internal class AndroidCrossfadeEngine(
                     .build(),
                 handleAudioFocus
             )
+            // Time to first sound (DJE-268): on Android the first audible sample leaves about
+            // 120 ms after the "playing" state (emulator bench, 2026-12-09), so the bench times
+            // the real sound from ExoPlayer's own estimate (which can lie a few ms in the future). One
+            // line per start, resume or seek, plus one per underrun (more on a bad network). iOS
+            // logs the same marker at its first .playing (IOSCrossfadeEngine), where the sound
+            // follows within a few ms. Ping-pong engines only, on both platforms: the standard
+            // backend has no marker on either.
+            addAnalyticsListener(object : AnalyticsListener {
+                override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
+                    androidXfadeLog("audio_playout_start engine=$name startMs=$playoutStartSystemTimeMs")
+                }
+
+                override fun onAudioUnderrun(
+                    eventTime: AnalyticsListener.EventTime,
+                    bufferSize: Int,
+                    bufferSizeMs: Long,
+                    elapsedSinceLastFeedMs: Long
+                ) {
+                    androidXfadeLog("audio_underrun engine=$name bufferMs=$bufferSizeMs sinceFeedMs=$elapsedSinceLastFeedMs")
+                }
+            })
         }
 
     var state: AndroidCrossfadeEngineState = AndroidCrossfadeEngineState.IDLE

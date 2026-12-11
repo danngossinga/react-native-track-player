@@ -1,3 +1,17 @@
+//
+//  PingPongPlaybackBackend.swift
+//  RNTrackPlayer
+//
+//  Routes native commands to the two-engine crossfade orchestrator while it is the
+//  authoritative backend, and takes part in handoffs with the standard backend.
+//
+//  The queue lives only in the orchestrator (`IOSPlaybackOrchestrator.queueSnapshot`).
+//  The shared SwiftAudioEx `QueuedAudioPlayer` (`player`) is kept for what it still
+//  owns here, the remote commands, the Now Playing centre and the repeat mode, but
+//  never receives the tracks: any item added to it made it load the current track on
+//  its own muted AVPlayer, which downloaded the start of every track twice.
+//
+
 import Foundation
 import SwiftAudioEx
 
@@ -16,7 +30,9 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
     private let player: QueuedAudioPlayer
     private let orchestrator: IOSPlaybackOrchestrator
     private let transitionGenerationSidecar: PlaybackTransitionGenerationSidecar
-    private let queueProvider: () -> [Track]
+    /// Reads the queue of the backend being replaced (the standard player's items) when
+    /// this backend is a handoff candidate. Never used for this backend's own queue.
+    private let incomingQueueProvider: () -> [Track]
     private let onCommitted: (IOSPlaybackOrchestrator, QueuedAudioPlayer) -> Void
     private let onActivated: (IOSPlaybackOrchestrator) -> Void
     private let onDisposed: (IOSPlaybackOrchestrator, QueuedAudioPlayer) -> Void
@@ -36,7 +52,7 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
         onActivated: @escaping (IOSPlaybackOrchestrator) -> Void,
         onDisposed: @escaping (IOSPlaybackOrchestrator, QueuedAudioPlayer) -> Void,
         initiallyAuthoritative: Bool = false,
-        queueProvider: @escaping () -> [Track]
+        incomingQueueProvider: @escaping () -> [Track]
     ) {
         self.player = player
         self.orchestrator = orchestrator
@@ -45,7 +61,7 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
         self.onActivated = onActivated
         self.onDisposed = onDisposed
         self.isAuthoritative = initiallyAuthoritative
-        self.queueProvider = queueProvider
+        self.incomingQueueProvider = incomingQueueProvider
     }
 
     var playbackState: State { return orchestrator.playbackState }
@@ -58,14 +74,14 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
     var publicRate: Float { return orchestrator.rate }
     var publicPlayWhenReady: Bool { return orchestrator.playWhenReady }
     var publicRepeatMode: Int { return player.repeatMode.rawValue }
-    var queue: [Track] { return queueProvider() }
+    var queue: [Track] { return orchestrator.queueSnapshot }
 
     func settleActiveTransition() throws {
         orchestrator.settleActiveTransition()
     }
 
     func snapshot() throws -> PlaybackBackendSnapshot {
-        let queue = queueProvider()
+        let queue = orchestrator.queueSnapshot
         queueState.captureAuthoritative(queue)
         let index = queue.indices.contains(orchestrator.currentIndex) ? orchestrator.currentIndex : nil
         return PlaybackBackendSnapshot(
@@ -82,7 +98,7 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
     }
 
     func prepareSilently(_ snapshot: PlaybackBackendSnapshot) throws {
-        let queue = queueProvider()
+        let queue = incomingQueueProvider()
         pendingQueueChanged = !samePlaybackBackendTrackObjects(queueState.pending, queue)
         transitionGenerationSidecar.restore(snapshot.transitionGeneration)
         queueState.stage(queue)
@@ -93,17 +109,17 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
     func restore(_ snapshot: PlaybackBackendSnapshot) throws {
         transitionGenerationSidecar.restore(snapshot.transitionGeneration)
         let queue = isAuthoritative ? queueState.authoritative : queueState.pending
-        if isAuthoritative && !samePlaybackBackendTrackObjects(queueProvider(), queue) {
-            player.stop()
-            player.clear()
-            try player.add(items: queue)
-        }
+        // A rollback restores the queue this backend held before the handoff began.
+        let authoritativeQueueDiffers = isAuthoritative
+            && !samePlaybackBackendTrackObjects(orchestrator.queueSnapshot, queue)
         orchestrator.setRate(snapshot.rate)
         if isAuthoritative {
             player.repeatMode = SwiftAudioEx.RepeatMode(rawValue: snapshot.repeatMode) ?? .off
         }
         let expectedIndex = snapshot.activeIndex ?? -1
-        let queueNeedsReplacement = pendingQueueChanged || orchestrator.currentIndex != expectedIndex
+        let queueNeedsReplacement = pendingQueueChanged
+            || authoritativeQueueDiffers
+            || orchestrator.currentIndex != expectedIndex
         if queueNeedsReplacement {
             queueResetCount += 1
             orchestrator.replaceQueue(queue, currentIndex: snapshot.activeIndex ?? -1)
@@ -268,37 +284,74 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
         orchestrator.setQueue(tracks)
     }
 
+    // Queue edits follow SwiftAudioEx's `QueueManager` rules (same errors, same bounds),
+    // so JavaScript sees the same results as before, then hand the new queue to the
+    // orchestrator, which keeps the playing track when it is still in the queue.
+
     func add(_ tracks: [Track], at index: Int) throws {
-        try player.add(items: tracks, at: index)
-        orchestrator.setQueue(queueProvider())
+        var updated = orchestrator.queueSnapshot
+        guard !tracks.isEmpty else { return }
+        guard index >= 0 && index <= updated.count else {
+            throw AudioPlayerError.QueueError.invalidIndex(
+                index: index,
+                message: "Index to insert at has to be non-negative and equal to or smaller than the number of items: (\(updated.count))"
+            )
+        }
+        updated.insert(contentsOf: tracks, at: index)
+        orchestrator.setQueue(updated)
     }
 
     func remove(at indexes: [Int]) throws {
         let indexes = Array(Set(indexes)).sorted(by: >)
         guard !indexes.isEmpty else { return }
-        let validIndexes = player.items.indices
-        if let invalid = indexes.first(where: { !validIndexes.contains($0) }) {
+        var updated = orchestrator.queueSnapshot
+        if let invalid = indexes.first(where: { !updated.indices.contains($0) }) {
             throw AudioPlayerError.QueueError.invalidIndex(index: invalid, message: "One or more indexes were out of bounds.")
         }
         for index in indexes {
-            try player.removeItem(at: index)
+            updated.remove(at: index)
         }
-        orchestrator.setQueue(queueProvider())
+        orchestrator.setQueue(updated)
     }
 
     func move(from: Int, to: Int) throws {
-        try player.moveItem(fromIndex: from, toIndex: to)
-        orchestrator.setQueue(queueProvider())
+        var updated = orchestrator.queueSnapshot
+        guard !updated.isEmpty else { throw AudioPlayerError.QueueError.empty }
+        guard updated.indices.contains(from) else {
+            throw AudioPlayerError.QueueError.invalidIndex(
+                index: from,
+                message: "FromIndex has to be positive and smaller than the count of current items (\(updated.count))"
+            )
+        }
+        guard to >= 0 else {
+            throw AudioPlayerError.QueueError.invalidIndex(
+                index: to,
+                message: "ToIndex has to be positive and smaller than the count of current items (\(updated.count))"
+            )
+        }
+        let track = updated.remove(at: from)
+        updated.insert(track, at: min(updated.count, to))
+        orchestrator.setQueue(updated)
     }
 
+    /// Removes the tracks after the one the orchestrator plays. (The old mirror used its
+    /// own current index, which stayed on the first track after any skip.) With no
+    /// active track (queue set but not played yet, or stopped) nothing is removed, like
+    /// Android's `removeUpcoming` and the standard backend.
     func removeUpcomingTracks() {
-        player.removeUpcomingItems()
-        orchestrator.setQueue(queueProvider())
+        let currentIndex = orchestrator.currentIndex
+        guard currentIndex >= 0 else { return }
+        var updated = orchestrator.queueSnapshot
+        let nextIndex = currentIndex + 1
+        guard nextIndex < updated.count else { return }
+        updated.removeSubrange(nextIndex..<updated.count)
+        orchestrator.setQueue(updated)
     }
 
+    /// `player.clear()` still runs: it empties any items left by a standard backend that
+    /// was authoritative before, and resets Now Playing as before, without loading.
     func replaceQueue(_ tracks: [Track]) throws {
         player.clear()
-        try player.add(items: tracks)
         player.volume = 0
         orchestrator.replaceQueue(tracks, currentIndex: -1)
     }
@@ -308,8 +361,9 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
         orchestrator.replaceQueue([], currentIndex: -1)
     }
 
+    /// The orchestrator's `load` makes the queue `[track]`; the queue the app reads now
+    /// says the same (the old mirror replaced only its own current item).
     func load(_ track: Track, completion: @escaping (Result<Int, Error>) -> Void) {
-        player.load(item: track)
         player.volume = 0
         orchestrator.load(track: track, completion: completion)
     }
