@@ -50,12 +50,34 @@ class LightStartTest {
 
     @Test
     fun aPreloadedTrackStopsBeingLightAfterItsStartSegments() {
-        // Never plays while preloaded (position stays), so only the count ends the start.
+        // A preloaded engine never plays (position stays), so only the count ends the start.
         val start = LightStart.StartPhase(2)
         start.update(playbackPositionUs = 0L, loadedSegments = 0)
         start.update(playbackPositionUs = 0L, loadedSegments = 1)
         assertTrue(start.light)
         start.update(playbackPositionUs = 0L, loadedSegments = 2)
+        assertFalse(start.light)
+    }
+
+    @Test
+    fun aGaplessNextTrackLoadingWhileTheCurrentPlaysIsAPreload() {
+        // Standard mode: the next period loads with a negative position that rises while the
+        // current track plays; only its segment count, or its own start, ends the light start.
+        val start = LightStart.StartPhase(2)
+        start.update(playbackPositionUs = -50_000_000L, loadedSegments = 0)
+        start.update(playbackPositionUs = -49_500_000L, loadedSegments = 1)
+        assertTrue(start.light)
+        start.update(playbackPositionUs = -49_000_000L, loadedSegments = 2)
+        assertFalse(start.light)
+    }
+
+    @Test
+    fun aGaplessNextTrackThatStartsPlayingEndsItsLightStart() {
+        val start = LightStart.StartPhase(3)
+        start.update(playbackPositionUs = -2_000_000L, loadedSegments = 0)
+        start.update(playbackPositionUs = -1_000_000L, loadedSegments = 1)
+        assertTrue(start.light)
+        start.update(playbackPositionUs = 40_000L, loadedSegments = 1)
         assertFalse(start.light)
     }
 

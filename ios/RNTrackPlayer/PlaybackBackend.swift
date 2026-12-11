@@ -1146,6 +1146,9 @@ final class IOSLightStart {
 
     deinit {
         loadObservation?.invalidate()
+        // Dropped while still light (backend disposed, item replaced): never leave an item that may
+        // still play capped at the lightest quality.
+        if phase.light { item?.preferredPeakBitRate = 0 }
     }
 
     var isLight: Bool { phase.light }

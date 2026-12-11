@@ -132,6 +132,11 @@ internal object LightStart {
      * Whether a selection is still starting. Decided at its first update (light only if nothing
      * was loaded yet) and ended for good once the track plays or holds [startSegments] segments.
      * ExoPlayer updates a selection on its loading thread only.
+     *
+     * "Plays" = the position moved and is not negative. In the standard mode one ExoPlayer holds the
+     * whole queue, and a next track that loads while the current one plays gets a negative period
+     * position that rises with the current track (MediaPeriodHolder.toPeriodTime): that is a
+     * preload, which ends only by the segment count, as in the crossfade engines.
      */
     class StartPhase(private val startSegments: Int) {
         @Volatile
@@ -147,7 +152,8 @@ internal object LightStart {
                 if (loadedSegments > 0) light = false
                 return
             }
-            if (playbackPositionUs > first || loadedSegments >= startSegments) light = false
+            val plays = playbackPositionUs > first && playbackPositionUs >= 0
+            if (plays || loadedSegments >= startSegments) light = false
         }
     }
 
