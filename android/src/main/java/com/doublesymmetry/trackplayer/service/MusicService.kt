@@ -18,6 +18,7 @@ import androidx.core.app.NotificationCompat.PRIORITY_LOW
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import com.doublesymmetry.kotlinaudio.models.*
 import com.doublesymmetry.kotlinaudio.models.NotificationButton.*
+import com.doublesymmetry.kotlinaudio.players.KotlinAudioExoPlayerAccess
 import com.doublesymmetry.kotlinaudio.players.QueuedAudioPlayer
 import com.doublesymmetry.trackplayer.R as TrackPlayerR
 import com.doublesymmetry.trackplayer.extensions.NumberExt.Companion.toMilliseconds
@@ -73,6 +74,9 @@ class MusicService : HeadlessJsTaskService() {
     // The crossfade engines' start buffer (playBuffer option, setup only, as on iOS); ExoPlayer's
     // default 2.5 s until setupPlayer sets it.
     private var orchestratorPlayBufferMs: Int = DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS
+    // How many start segments of a new track come in its lightest quality, both modes
+    // (lightStartSegments option, setup only, as on iOS; LightStart.kt).
+    private var lightStartSegments: Int = LightStart.DEFAULT_START_SEGMENTS
     private var playbackBackendFacade: PlaybackBackendFacade? = null
     private var orchestratedMediaSurface: AndroidOrchestratedMediaSurface? = null
     private val playbackControlOwnerRegistry = PlaybackControlOwnerRegistry()
@@ -337,6 +341,7 @@ class MusicService : HeadlessJsTaskService() {
             audioContentType = orchestratorAudioContentType,
             handleAudioFocus = orchestratorHandlesAudioFocus,
             playBufferMs = orchestratorPlayBufferMs,
+            lightStartSegments = lightStartSegments,
             delegate = object : AndroidPlaybackOrchestratorDelegate {
                 override fun onPlaybackStateChanged(state: AudioPlayerState) {
                     if (!isAuthoritative()) return
@@ -628,8 +633,17 @@ class MusicService : HeadlessJsTaskService() {
         crossfadeEnabled = playerOptions?.getBoolean(CROSSFADE_KEY, false) ?: false
         automaticallyUpdateNotificationMetadata = playerOptions?.getBoolean(AUTO_UPDATE_METADATA, true) ?: true
 
+        if (playerOptions?.containsKey(LIGHT_START_SEGMENTS_KEY) == true) {
+            playerOptions.getDouble(LIGHT_START_SEGMENTS_KEY).toInt().takeIf { it >= 1 }
+                ?.let { lightStartSegments = it }
+        }
+        val startSegments = lightStartSegments
+
         standardPlayerFactory = {
-            QueuedAudioPlayer(this@MusicService, playerConfig, bufferConfig, cacheConfig)
+            QueuedAudioPlayer(this@MusicService, playerConfig, bufferConfig, cacheConfig).also {
+                // Every new track starts on its lightest quality, then climbs (LightStart.kt).
+                LightStart.applyTo(KotlinAudioExoPlayerAccess.exoPlayerOf(it), startSegments)
+            }
         }
         orchestratorAudioContentType = playerConfig.audioContentType.toExoAudioContentType()
         orchestratorHandlesAudioFocus = handleAudioFocus
@@ -1722,6 +1736,7 @@ class MusicService : HeadlessJsTaskService() {
         const val MIN_BUFFER_KEY = "minBuffer"
         const val MAX_BUFFER_KEY = "maxBuffer"
         const val PLAY_BUFFER_KEY = "playBuffer"
+        const val LIGHT_START_SEGMENTS_KEY = "lightStartSegments"
         const val BACK_BUFFER_KEY = "backBuffer"
 
         const val FORWARD_JUMP_INTERVAL_KEY = "forwardJumpInterval"

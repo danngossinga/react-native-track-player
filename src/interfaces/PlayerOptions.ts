@@ -47,6 +47,19 @@ export interface PlayerOptions {
    */
   playBuffer?: number;
   /**
+   * How many start segments of every new adaptive (HLS) track come in its
+   * lightest quality, before the player chooses by the measured network. A
+   * track stays light until it plays or has loaded this many segments, so the
+   * start segments prepared during a press are used and the first sound comes
+   * sooner; the player then climbs at its own pace.
+   *
+   * iOS and Android, both backends, setup only. A whole number of at least 1;
+   * any other value keeps the default.
+   *
+   * @default 2
+   */
+  lightStartSegments?: number;
+  /**
    * Maximum cache size in kilobytes.
    *
    * Supported on Android only.
