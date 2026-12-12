@@ -7,10 +7,12 @@ import android.os.SystemClock
 import com.doublesymmetry.trackplayer.model.TrackAudioItem
 import com.doublesymmetry.trackplayer.utils.RejectionException
 import com.google.android.exoplayer2.C
+import com.google.android.exoplayer2.DefaultLoadControl
 import com.google.android.exoplayer2.ExoPlayer
 import com.google.android.exoplayer2.MediaItem
 import com.google.android.exoplayer2.MediaMetadata
 import com.google.android.exoplayer2.Player
+import com.google.android.exoplayer2.analytics.AnalyticsListener
 import com.google.android.exoplayer2.audio.AudioAttributes
 import com.google.android.exoplayer2.source.DefaultMediaSourceFactory
 import com.google.android.exoplayer2.upstream.DefaultDataSource
@@ -43,6 +45,8 @@ internal interface AndroidCrossfadeEnginePort {
     val durationMs: Long
     val bufferedMs: Long
     val isReady: Boolean
+    /** Sound is coming out (or about to): ready, told to play and not held back by the system. */
+    val isPlaying: Boolean
     val playbackState: Int
     val currentVolume: Float
     val playerErrorMessage: String?
@@ -56,6 +60,14 @@ internal interface AndroidCrossfadeEnginePort {
         ticket: PlaybackOperationTicket? = null
     )
     fun play(rate: Float = 1f)
+
+    /**
+     * Waits for the player to play after [play], at most [timeoutMs] in all (no default: every
+     * call passes the app's playStartTimeoutMs). Throws `crossfade_play_start_timeout` or
+     * `crossfade_engine_error` with the player paused, and a cancellation when [ticket] is
+     * cancelled, the engine is reset or the audio focus is lost (see [PlayStartGate]).
+     */
+    suspend fun awaitPlaying(timeoutMs: Long, ticket: PlaybackOperationTicket)
     fun pause()
     fun reset()
     fun release()
@@ -68,11 +80,51 @@ internal interface AndroidCrossfadeEnginePort {
     fun setRate(value: Float)
 }
 
+/** The four buffer durations (ms) a crossfade engine's ExoPlayer is built with. */
+internal data class CrossfadeBufferDurations(
+    val minBufferMs: Int,
+    val maxBufferMs: Int,
+    val bufferForPlaybackMs: Int,
+    val bufferForPlaybackAfterRebufferMs: Int
+)
+
+/**
+ * The start rule, same as the iOS engine: a track starts once [playBufferMs] of audio has arrived
+ * (the `playBuffer` option, ExoPlayer's 2.5 s by default; with 4 s segments, the first segment).
+ * Only that start threshold is the app's: the other buffers keep ExoPlayer's defaults, raised to
+ * the start buffer when it is larger, since ExoPlayer requires min >= start and max >= min.
+ */
+internal fun crossfadeBufferDurations(playBufferMs: Int): CrossfadeBufferDurations {
+    val startMs = max(0, playBufferMs)
+    val rebufferMs = DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
+    val minMs = max(DefaultLoadControl.DEFAULT_MIN_BUFFER_MS, max(startMs, rebufferMs))
+    return CrossfadeBufferDurations(
+        minBufferMs = minMs,
+        maxBufferMs = max(DefaultLoadControl.DEFAULT_MAX_BUFFER_MS, minMs),
+        bufferForPlaybackMs = startMs,
+        bufferForPlaybackAfterRebufferMs = rebufferMs
+    )
+}
+
+internal fun crossfadeLoadControl(playBufferMs: Int): DefaultLoadControl {
+    val durations = crossfadeBufferDurations(playBufferMs)
+    return DefaultLoadControl.Builder()
+        .setBufferDurationsMs(
+            durations.minBufferMs,
+            durations.maxBufferMs,
+            durations.bufferForPlaybackMs,
+            durations.bufferForPlaybackAfterRebufferMs
+        )
+        .build()
+}
+
 internal class AndroidCrossfadeEngine(
     context: Context,
     override val name: String,
     audioContentType: Int,
-    handleAudioFocus: Boolean
+    handleAudioFocus: Boolean,
+    playBufferMs: Int = DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
+    lightStartSegments: Int = LightStart.DEFAULT_START_SEGMENTS
 ) : AndroidCrossfadeEnginePort {
     private val httpDataSourceFactory = DefaultHttpDataSource.Factory()
     private val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
@@ -80,11 +132,18 @@ internal class AndroidCrossfadeEngine(
     private var preparedItem: TrackAudioItem? = null
     private var preparedTrackKey: String? = null
     private var operationGeneration = 0L
+    private val playStartGate = PlayStartGate(nowMs = { SystemClock.elapsedRealtime() })
+    // Tells this engine's light start whether its track is being started or preloaded (LightStart.kt).
+    private val lightStartPlayIntent = LightStart.PlayIntent()
 
     val player: ExoPlayer = ExoPlayer.Builder(context)
         .setMediaSourceFactory(mediaSourceFactory)
+        .setLoadControl(crossfadeLoadControl(playBufferMs))
+        // Every new track starts on its lightest quality, then climbs (LightStart.kt).
+        .setTrackSelector(LightStart.trackSelector(context, lightStartSegments, lightStartPlayIntent))
         .build()
         .apply {
+            LightStart.watch(this, lightStartPlayIntent)
             volume = 0f
             playWhenReady = false
             setAudioAttributes(
@@ -94,6 +153,27 @@ internal class AndroidCrossfadeEngine(
                     .build(),
                 handleAudioFocus
             )
+            // Time to first sound (DJE-268): on Android the first audible sample leaves about
+            // 120 ms after the "playing" state (emulator bench, 2026-12-09), so the bench times
+            // the real sound from ExoPlayer's own estimate (which can lie a few ms in the future). One
+            // line per start, resume or seek, plus one per underrun (more on a bad network). iOS
+            // logs the same marker at its first .playing (IOSCrossfadeEngine), where the sound
+            // follows within a few ms. Ping-pong engines only, on both platforms: the standard
+            // backend has no marker on either.
+            addAnalyticsListener(object : AnalyticsListener {
+                override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
+                    androidXfadeLog("audio_playout_start engine=$name startMs=$playoutStartSystemTimeMs")
+                }
+
+                override fun onAudioUnderrun(
+                    eventTime: AnalyticsListener.EventTime,
+                    bufferSize: Int,
+                    bufferSizeMs: Long,
+                    elapsedSinceLastFeedMs: Long
+                ) {
+                    androidXfadeLog("audio_underrun engine=$name bufferMs=$bufferSizeMs sinceFeedMs=$elapsedSinceLastFeedMs")
+                }
+            })
         }
 
     var state: AndroidCrossfadeEngineState = AndroidCrossfadeEngineState.IDLE
@@ -115,6 +195,9 @@ internal class AndroidCrossfadeEngine(
 
     override val isReady: Boolean
         get() = player.playbackState == Player.STATE_READY
+
+    override val isPlaying: Boolean
+        get() = player.isPlaying
 
     override val playbackState: Int
         get() = player.playbackState
@@ -179,6 +262,22 @@ internal class AndroidCrossfadeEngine(
         player.playWhenReady = true
         player.play()
         state = AndroidCrossfadeEngineState.PLAYING
+    }
+
+    override suspend fun awaitPlaying(timeoutMs: Long, ticket: PlaybackOperationTicket) {
+        val generation = operationGeneration
+        playStartGate.await(
+            timeoutMs = timeoutMs,
+            ticket = ticket,
+            observe = { playStartObservationOf(player, isCurrent = operationGeneration == generation) },
+            onFailed = {
+                androidXfadeLog("$name play start failed playbackState=${player.playbackState}")
+                // Silent: a player that becomes ready later must not start by itself.
+                player.playWhenReady = false
+                player.pause()
+                state = AndroidCrossfadeEngineState.FAILED
+            }
+        )
     }
 
     override fun pause() {
@@ -289,8 +388,16 @@ internal const val DEFAULT_PREPARE_TIMEOUT_MS = 5000L
 internal const val DEFAULT_STANDARD_READY_TIMEOUT_MS = 5000L
 internal const val STANDARD_READY_TIMEOUT_KEY = "standardReadyTimeoutMs"
 
+/** How long a crossfade engine waits for playback to start after a play (`playStartTimeoutMs`). Same as iOS. */
+internal const val DEFAULT_PLAY_START_TIMEOUT_MS = 8000L
+internal const val PLAY_START_TIMEOUT_KEY = "playStartTimeoutMs"
+
+/** How long the standard backend waits for a seek to complete (`standardSeekTimeoutMs`). Same as iOS. */
+internal const val DEFAULT_STANDARD_SEEK_TIMEOUT_MS = 25000L
+internal const val STANDARD_SEEK_TIMEOUT_KEY = "standardSeekTimeoutMs"
+
 /**
- * A timeout option (`prepareTimeoutMs`, `standardReadyTimeoutMs`), in milliseconds, read from setup
+ * A timeout option (`prepareTimeoutMs`, `playStartTimeoutMs`...), in milliseconds, read from setup
  * or update options: null when it is absent or not a number from 1 to 2147483646, so the current
  * value is kept.
  */

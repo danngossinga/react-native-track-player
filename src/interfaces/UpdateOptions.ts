@@ -27,20 +27,30 @@ export interface UpdateOptions {
    */
   prepareTimeoutMs?: number;
   /**
-   * iOS crossfade backend: how long, in milliseconds, playback may take to start (after `play`, a
-   * load that plays at once, or the incoming song of a crossfade) before it fails. Defaults to
-   * 8000. A backend switch and the play used to resume after an interruption wait at least this
-   * long plus 2 s. Same bounds and rules as `prepareTimeoutMs`.
+   * Crossfade backend (iOS and Android): how long in all, in milliseconds, playback may take to
+   * start (after `play`, a load that plays at once, or the incoming song of a crossfade) before it
+   * fails (Android: `crossfade_play_start_timeout`). Defaults to 8000. On iOS, a backend switch and
+   * the play used to resume after an interruption wait at least this long plus 2 s; on Android, a
+   * backend switch does not wait for playback to start. Same bounds and rules as
+   * `prepareTimeoutMs`.
    */
   playStartTimeoutMs?: number;
+  /**
+   * iOS and Android: the longest, in milliseconds, the output stays warm after
+   * `setOutputWarm(true)` when nobody ends it (no play, no `setOutputWarm(false)`). Defaults to
+   * 10000. Same bounds and rules as `prepareTimeoutMs`.
+   */
+  outputWarmUpMaxMs?: number;
   /**
    * Standard backend (iOS and Android): how long, in milliseconds, a track restored by a backend
    * switch may take to be ready. Defaults to 5000. Same bounds and rules as `prepareTimeoutMs`.
    */
   standardReadyTimeoutMs?: number;
   /**
-   * iOS standard backend: how long, in milliseconds, a seek may take before it fails
-   * (`standard_seek_timeout`). Defaults to 25000. Same bounds and rules as `prepareTimeoutMs`.
+   * Standard backend (iOS and Android): how long in all, in milliseconds, a seek may take before it
+   * fails (`standard_seek_timeout`), the time spent behind earlier seeks included. A seek ends when
+   * AVPlayer says it is done (iOS) or once enough audio is buffered at the target (Android).
+   * Defaults to 25000. Same bounds and rules as `prepareTimeoutMs`.
    */
   standardSeekTimeoutMs?: number;
 

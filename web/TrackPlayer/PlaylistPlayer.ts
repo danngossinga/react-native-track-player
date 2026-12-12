@@ -91,14 +91,18 @@ export class PlaylistPlayer extends Player {
     }
   }
 
-  public async skip(index: number, initialPosition?: number) {
+  /** playWhenReady: -1 (or left out) keeps the play intent, 0 loads paused, 1 plays (as native). */
+  public async skip(index: number, initialPosition?: number, playWhenReady = -1) {
     const track = this.playlist[index];
 
     if (track === undefined) {
       throw new Error('index out of bounds');
     }
 
+    // A pause is applied before the move (nothing sounds from the old place), a play after.
+    if (playWhenReady === 0) await this.pause();
     await this.goToIndex(index, initialPosition);
+    if (playWhenReady === 1) await this.play();
   }
 
   public async skipToNext(initialPosition?: number) {

@@ -211,9 +211,12 @@ export async function removeUpcomingTracks(): Promise<void> {
  *
  * @param index The index of the track to skip to.
  * @param initialPosition (Optional) The initial position to seek to in seconds.
+ * @param playWhenReady (Optional) Play the track as soon as it is ready (`true`) or load it
+ * paused (`false`). Left out, the current play intent is kept. Passing `true` saves the round trip
+ * of a separate `play()` after the skip (time to first sound).
  */
-export async function skip(index: number, initialPosition = -1): Promise<void> {
-  return TrackPlayer.skip(index, initialPosition);
+export async function skip(index: number, initialPosition = -1, playWhenReady?: boolean): Promise<void> {
+  return TrackPlayer.skip(index, initialPosition, playWhenReady === undefined ? -1 : playWhenReady ? 1 : 0);
 }
 
 /**
@@ -343,6 +346,22 @@ export async function setPlayWhenReady(
   playWhenReady: boolean
 ): Promise<boolean> {
   return TrackPlayer.setPlayWhenReady(playWhenReady);
+}
+
+/**
+ * Keeps the audio output ready while a finger is on a song (time to first sound): `true` on
+ * press-in, `false` when the finger leaves without playing. Warming plays silence on the output
+ * so the first sound does not wait for the output to start (iOS about 90 ms, Android about
+ * 40 ms on the bench). Without `autoHandleInterruptions`, another app's audio keeps playing during
+ * the press on both platforms (iOS activates a session that mixes with other apps, Android takes
+ * no audio focus); with it, both pause the other app on press-in (Android takes a transient
+ * focus, iOS does not mix). Playing restores the app's usual session on both. It is skipped while the player plays or
+ * means to play a track it is loading, buffering or holding ready. It ends by itself when the
+ * player plays, or after `outputWarmUpMaxMs` (setupPlayer/updateOptions, default 10 s). Does
+ * nothing on web.
+ */
+export async function setOutputWarm(warm: boolean): Promise<void> {
+  return TrackPlayer.setOutputWarm(warm);
 }
 
 /**

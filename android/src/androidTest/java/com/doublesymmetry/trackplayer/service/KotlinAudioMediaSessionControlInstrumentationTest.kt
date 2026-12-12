@@ -209,7 +209,8 @@ class KotlinAudioMediaSessionControlInstrumentationTest {
                     onActivated = {},
                     onDisposed = {},
                     onLogicalActiveItemActivated = activatedIndices::add,
-                    readinessGate = StandardPlaybackReadinessGate(timeoutMs = { DEFAULT_STANDARD_READY_TIMEOUT_MS })
+                    readinessGate = StandardPlaybackReadinessGate(timeoutMs = { DEFAULT_STANDARD_READY_TIMEOUT_MS }),
+                    seekTimeoutMs = { DEFAULT_STANDARD_SEEK_TIMEOUT_MS }
                 )
                 val snapshot = PlaybackBackendSnapshot.empty().copy(
                     queueIds = items.map { it.track.queueId.toString() },

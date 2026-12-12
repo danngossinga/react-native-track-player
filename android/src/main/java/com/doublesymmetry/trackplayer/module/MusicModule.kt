@@ -206,18 +206,14 @@ class MusicModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaM
 
         // Validate buffer keys.
         val bundledData = Arguments.toBundle(data)
-        val minBuffer =
-            bundledData?.getDouble(MusicService.MIN_BUFFER_KEY)?.toMilliseconds()?.toInt()
-                ?: DEFAULT_MIN_BUFFER_MS
-        val maxBuffer =
-            bundledData?.getDouble(MusicService.MAX_BUFFER_KEY)?.toMilliseconds()?.toInt()
-                ?: DEFAULT_MAX_BUFFER_MS
-        val playBuffer =
-            bundledData?.getDouble(MusicService.PLAY_BUFFER_KEY)?.toMilliseconds()?.toInt()
-                ?: DEFAULT_BUFFER_FOR_PLAYBACK_MS
-        val backBuffer =
-            bundledData?.getDouble(MusicService.BACK_BUFFER_KEY)?.toMilliseconds()?.toInt()
-                ?: DEFAULT_BACK_BUFFER_DURATION_MS
+        // A key the app left out takes its default (Bundle.getDouble would read it as 0, so
+        // `playBuffer` alone was refused as larger than a missing minBuffer; iOS accepts it).
+        fun bufferMs(key: String, defaultMs: Int): Int =
+            bufferOptionMs(bundledData?.containsKey(key) == true, bundledData?.getDouble(key) ?: 0.0, defaultMs)
+        val minBuffer = bufferMs(MusicService.MIN_BUFFER_KEY, DEFAULT_MIN_BUFFER_MS)
+        val maxBuffer = bufferMs(MusicService.MAX_BUFFER_KEY, DEFAULT_MAX_BUFFER_MS)
+        val playBuffer = bufferMs(MusicService.PLAY_BUFFER_KEY, DEFAULT_BUFFER_FOR_PLAYBACK_MS)
+        val backBuffer = bufferMs(MusicService.BACK_BUFFER_KEY, DEFAULT_BACK_BUFFER_DURATION_MS)
 
         if (playBuffer < 0) {
             promise.reject(
@@ -512,12 +508,14 @@ class MusicModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaM
     }
 
     @ReactMethod
-    fun skip(index: Double, initialTime: Double, callback: Promise) {
+    fun skip(index: Double, initialTime: Double, playWhenReady: Double, callback: Promise) {
         scope.launch {
         if (verifyServiceBoundOrReject(callback)) return@launch
 
         completeCommand(callback) {
-            musicService.skip(index.toInt())
+            // -1 keeps the play intent; 0 or 1 sets it before the track loads (no separate play()
+            // round trip after the skip: time to first sound).
+            musicService.skip(index.toInt(), if (playWhenReady < 0) null else playWhenReady > 0)
             if (initialTime >= 0) {
                 musicService.seekTo(initialTime.toFloat())
             }
@@ -721,8 +719,21 @@ class MusicModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaM
         scope.launch {
         if (verifyServiceBoundOrReject(callback)) return@launch
 
-        musicService.setPlayWhenReady(playWhenReady)
-        callback.resolve(null)
+        // A play can fail or be cancelled: the promise rejects (uncaught here, it would end the app).
+        completeCommand(callback) { musicService.setPlayWhenReady(playWhenReady) }
+    }
+    }
+
+    /**
+     * Time to first sound, step 5b: keeps the output warm while a finger is on a song
+     * (MusicService.setOutputWarm). iOS: RNTrackPlayer.setOutputWarm.
+     */
+    @ReactMethod
+    fun setOutputWarm(warm: Boolean, callback: Promise) {
+        scope.launch {
+        if (verifyServiceBoundOrReject(callback)) return@launch
+
+        completeCommand(callback) { musicService.setOutputWarm(warm) }
     }
     }
 
@@ -866,3 +877,10 @@ class MusicModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaM
     }
     }
 }
+
+/**
+ * A buffer option of setupPlayer in milliseconds: its default when the app left the key out,
+ * otherwise the seconds it gave. Used to validate the options as the players will read them.
+ */
+internal fun bufferOptionMs(present: Boolean, seconds: Double, defaultMs: Int): Int =
+    if (present) (seconds * 1000).toLong().toInt() else defaultMs

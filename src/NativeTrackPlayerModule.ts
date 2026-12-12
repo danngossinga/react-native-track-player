@@ -64,7 +64,8 @@ export interface Spec extends TurboModule {
   move(fromIndex: Double, toIndex: Double): Promise<void>;
   remove(objects?: ReadonlyArray<Double> | null): Promise<void>;
   removeUpcomingTracks(): Promise<void>;
-  skip(trackIndex: Double, initialTime: Double): Promise<void>;
+  // playWhenReady: -1 keeps the current play intent, 0 loads paused, 1 plays as soon as ready.
+  skip(trackIndex: Double, initialTime: Double, playWhenReady: Double): Promise<void>;
   skipToNext(initialTime: Double): Promise<void>;
   skipToPrevious(initialTime: Double): Promise<void>;
   reset(): Promise<void>;
@@ -72,6 +73,7 @@ export interface Spec extends TurboModule {
   pause(): Promise<void>;
   stop(): Promise<void>;
   setPlayWhenReady(playWhenReady: boolean): Promise<boolean>;
+  setOutputWarm(warm: boolean): Promise<void>;
   getPlayWhenReady(): Promise<boolean>;
   retry(): Promise<void>;
   seekTo(time: Double): Promise<void>;

@@ -81,10 +81,31 @@ final class IOSCrossfadeEngine {
     /// How long playback may take to start after `play` (`playStartTimeoutMs`, 8000 ms by
     /// default). Read at every play, so a new value from the app applies to the next one at once.
     var playStartTimeoutMs: () -> Int = { playStartTimeoutDefaultMs }
+    /// How much audio (s) a track needs before it starts (`playBuffer`, 2.5 s by default, as on
+    /// Android). Read at every load.
+    var playBufferSeconds: () -> Double = { playBufferDefaultSeconds }
+    /// How many start segments of a new item come in its lightest quality (`lightStartSegments`,
+    /// 2 by default, as on Android). Read at every load.
+    var lightStartSegments: () -> Int = { lightStartSegmentsDefault }
+    /// How far ahead AVPlayer buffers once a track plays: the value this engine always used.
+    static let playingForwardBufferSeconds: Double = 6
+    /// AVPlayer reads a forward buffer of 0 as "choose for me", which buffers more, not less: a
+    /// `playBuffer` of 0 asks for this smallest positive value instead.
+    static let smallestStartBufferSeconds: Double = 0.1
+
+    /// The forward buffer an item loads with: the app's `playBuffer`, at least the smallest one.
+    static func startForwardBufferSeconds(playBuffer: Double) -> Double {
+        return max(playBuffer, smallestStartBufferSeconds)
+    }
     private let player = AVPlayer()
     private var pendingAsset: AVURLAsset?
+    /// The current item's light start (IOSLightStart, PlaybackBackend.swift): lowest quality until
+    /// it plays or has its start segments.
+    private var lightStart: IOSLightStart?
     private var itemStatusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
+    /// Watches for the first `.playing` after a start to switch the item to its playing buffer.
+    private var startSettleObservation: NSKeyValueObservation?
     private var timeoutWorkItem: DispatchWorkItem?
     private var generation = 0
     private let name: String
@@ -92,7 +113,11 @@ final class IOSCrossfadeEngine {
 
     init(name: String = "engine") {
         self.name = name
-        player.automaticallyWaitsToMinimizeStalling = true
+        // Start rule (same on Android): a track starts once `playBuffer` seconds have arrived, not
+        // when AVPlayer judges it "likely to keep up" (which waited for two 4 s segments). Each
+        // load asks only for the start buffer until ready and turns the wait off until the first
+        // `.playing`, so a stall later in the song is still handled by AVPlayer (`settleAfterStart`).
+        player.automaticallyWaitsToMinimizeStalling = false
         player.actionAtItemEnd = .pause
         player.volume = 0
 #if RNTP_E2E_PROBES
@@ -136,6 +161,20 @@ final class IOSCrossfadeEngine {
 
     var isReady: Bool {
         return player.currentItem?.status == .readyToPlay
+    }
+
+    /// The current item's forward buffer (s), nil without an item: the start buffer while it
+    /// loads, then `playingForwardBufferSeconds` once ready. Read by tests of the start rule.
+    var forwardBufferSeconds: Double? {
+        return player.currentItem?.preferredForwardBufferDuration
+    }
+
+    /// The forward buffer the last item was loaded with (the start buffer). Read by tests.
+    private(set) var loadForwardBufferSeconds: Double?
+
+    /// Whether AVPlayer waits to minimize stalling: off from each load until the track plays.
+    var waitsToMinimizeStalling: Bool {
+        return player.automaticallyWaitsToMinimizeStalling
     }
 
     var isPlaying: Bool {
@@ -186,7 +225,20 @@ final class IOSCrossfadeEngine {
                 }
 
                 let item = AVPlayerItem(asset: asset)
-                item.preferredForwardBufferDuration = 6
+                // Every new item starts on its lightest quality, then climbs (DJE-268).
+                let engineName = self.name
+                self.lightStart = IOSLightStart(
+                    item: item,
+                    startSegments: self.lightStartSegments(),
+                    playAsked: { [weak self] in (self?.player.rate ?? 0) > 0 }
+                ) { line in
+                    IOSPlaybackLog.log("\(engineName) \(line)")
+                }
+                // Until it is ready, the item only asks for the start buffer: AVPlayer reports the
+                // item ready once that much has arrived instead of filling its playing buffer.
+                item.preferredForwardBufferDuration = Self.startForwardBufferSeconds(playBuffer: self.playBufferSeconds())
+                self.loadForwardBufferSeconds = item.preferredForwardBufferDuration
+                self.player.automaticallyWaitsToMinimizeStalling = false
                 item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
                 self.pendingAsset = nil
                 self.player.replaceCurrentItem(with: item)
@@ -208,6 +260,10 @@ final class IOSCrossfadeEngine {
                             case .success:
                                 self.preroll(generation: currentGeneration) { result in
                                     if case .success = result {
+                                        // Readiness came on the start buffer; from here the item
+                                        // fills its playing buffer, so a standby track waiting for
+                                        // its crossfade preloads as much as before.
+                                        item.preferredForwardBufferDuration = Self.playingForwardBufferSeconds
                                         self.state = .ready
                                         IOSPlaybackLog.log("\(self.name) prepare end duration=\(self.duration) buffered=\(self.bufferedPosition)")
                                     }
@@ -250,13 +306,48 @@ final class IOSCrossfadeEngine {
         let currentGeneration = generation
         IOSPlaybackLog.log("\(name) play rate=\(rate) volume=\(player.volume)")
         player.playImmediately(atRate: max(rate, 0.1))
+        settleAfterStart(generation: currentGeneration)
         waitForPlaying(generation: currentGeneration, timeoutMs: playStartTimeoutMs(), completion: completion)
     }
 
     func play(rate: Float = 1) {
         IOSPlaybackLog.log("\(name) play fire-and-forget rate=\(rate) volume=\(player.volume)")
         player.playImmediately(atRate: max(rate, 0.1))
+        settleAfterStart(generation: generation)
         state = .playing
+    }
+
+    /// Once the track really plays, gives it back AVPlayer's stall protection (wait until likely
+    /// to keep up after a stall). Done on the first `.playing` rather than at `play`, because with
+    /// the wait on AVPlayer would hold the start for its own buffer.
+    private func settleAfterStart(generation: Int) {
+        startSettleObservation?.invalidate()
+        startSettleObservation = nil
+        if player.timeControlStatus == .playing {
+            settleStallWait()
+            return
+        }
+        startSettleObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observedPlayer, _ in
+            DispatchQueue.main.async {
+                guard let self = self, self.generation == generation, self.startSettleObservation != nil else { return }
+                if observedPlayer.timeControlStatus == .playing {
+                    self.settleStallWait()
+                }
+            }
+        }
+    }
+
+    private func settleStallWait() {
+        startSettleObservation?.invalidate()
+        startSettleObservation = nil
+        player.automaticallyWaitsToMinimizeStalling = true
+        IOSPlaybackLog.log("\(name) started, stall wait on")
+        lightStart?.played()
+        // Time to first sound (DJE-268): the same marker as Android's audio_playout_start
+        // (AndroidCrossfadeEngine), in wall-clock ms. On iOS the sound follows the first .playing
+        // within a few ms, so this stands for the real sound. It is taken on main after the KVO
+        // .playing, so it includes that hop; Android's is ExoPlayer's own playout estimate.
+        IOSPlaybackLog.log("audio_playout_start engine=\(name) startMs=\(Int64(Date().timeIntervalSince1970 * 1000))")
     }
 
     func pause() {
@@ -281,6 +372,8 @@ final class IOSCrossfadeEngine {
         itemStatusObservation = nil
         timeControlObservation?.invalidate()
         timeControlObservation = nil
+        startSettleObservation?.invalidate()
+        startSettleObservation = nil
         timeoutWorkItem?.cancel()
         timeoutWorkItem = nil
         pendingAsset?.cancelLoading()

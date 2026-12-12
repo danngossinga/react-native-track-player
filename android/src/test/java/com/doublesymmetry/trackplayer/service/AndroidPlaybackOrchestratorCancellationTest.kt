@@ -453,6 +453,37 @@ class AndroidPlaybackOrchestratorCancellationTest {
     }
 
     @Test
+    fun theNextSongIsPreloadedOnlyOnceTheLoadedOnePlaysAsOnIOS() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            RecordingOrchestratorDelegate(),
+            engineA,
+            engineB
+        )
+        try {
+            // A queue loaded paused (what the app does before play): the standby engine stays
+            // idle, so nothing competes with the first song's start.
+            orchestrator.setQueue(testItems(3))
+            orchestrator.skip(0)
+            runCurrent()
+            assertEquals(1, engineA.prepareCalls)
+            assertEquals(0, engineB.prepareCalls)
+            assertEquals(AndroidPlaybackOrchestratorState.PAUSED, orchestrator.snapshot().orchestratorState)
+
+            // Once it plays, the next song is preloaded.
+            orchestrator.play()
+            runCurrent()
+            assertEquals(1, engineA.prepareCalls)
+            assertEquals(1, engineB.prepareCalls)
+            assertEquals(1, orchestrator.privateField("preloadTargetIndex"))
+        } finally {
+            orchestrator.release()
+        }
+    }
+
+    @Test
     fun secondCrossfadeRejectsWithoutCancellingFirstAndPauseEmitsOneTerminalEvent() = runTest {
         val engineA = FakeCrossfadeEngine("engineA")
         val engineB = FakeCrossfadeEngine("engineB")
@@ -816,7 +847,9 @@ class AndroidPlaybackOrchestratorCancellationTest {
             ready = true
         }
 
+        override val isPlaying: Boolean get() = ready
         override fun play(rate: Float) = Unit
+        override suspend fun awaitPlaying(timeoutMs: Long, ticket: PlaybackOperationTicket) = Unit
         override fun pause() = Unit
 
         override fun reset() {
