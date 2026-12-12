@@ -166,6 +166,16 @@ internal class AndroidOrchestratedMediaSurface(
      * caller (often a track start) is not held, and several asks in one turn cost one publish.
      */
     fun publish(snapshot: AndroidPlaybackSnapshot, reason: String) {
+        if (!MediaSurfaceVisibility.shows(snapshot.currentItem)) {
+            // No current track (for example the warm-up before the first play): no empty card,
+            // like iOS. Only a card that is up is taken down, so repeated empty publishes
+            // (every warm-up snapshot) touch neither the session nor the notification.
+            if (lastSnapshot != null || ownsActiveControlSurface) {
+                hide()
+                androidXfadeLog("media surface hidden reason=$reason (no current track)")
+            }
+            return
+        }
         lastSnapshot = snapshot
         pendingReason = reason
         if (publishPosted) return
