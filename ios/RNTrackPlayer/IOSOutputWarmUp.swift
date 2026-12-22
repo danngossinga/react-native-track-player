@@ -29,6 +29,8 @@
 // - Off the main queue: its own serial queue starts and stops it and ends it on expiry (an engine
 //   start or a session activation on main delayed the play command; bench e2a). A lock guards
 //   only its flags, so the main queue's reads never wait for the engine.
+// - It also holds the module's audio session decision (audioSessionAction), a pure function, so
+//   the RNTrackPlayerBackendCore test target checks it without a session.
 // - It logs through a closure (RNTrackPlayer passes IOSPlaybackLog), so the file builds alone in
 //   the RNTrackPlayerBackendCore test target.
 
@@ -47,6 +49,39 @@ let outputWarmUpMaxDefaultMs = 10_000
 /// Android (outputWarmUpWanted).
 func outputWarmUpWanted(playWhenReady: Bool, playing: Bool, settling: Bool) -> Bool {
     !playing && !(playWhenReady && settling)
+}
+
+/// What `RNTrackPlayer.configureAudioSession` does with the audio session.
+enum AudioSessionAction: Equatable {
+    /// The warm-up's mixing session (a press holds the output, the player does not mean to play).
+    case warmUp
+    /// The app's own session: there is a track and the player means to play it.
+    case playback
+    /// No track and no press: give the session back, so another app may resume.
+    case deactivate
+    /// Leave the session as it is.
+    case keep
+}
+
+/// The session the player needs, read by `configureAudioSession`. `warmUpHeld`: a press holds
+/// the warm-up's output; `meansToPlay`: the player plays or means to play a track it settles
+/// (playerMeansToPlay); `hasItem`: the player has a track; `playIntent`: its play-when-ready.
+///
+/// A held warm-up with no track yet is never deactivated (DJE-268, 2026-12-22). A tap's play
+/// command sets the play intent while the ping-pong orchestrator has no current track
+/// (`currentIndex` stays -1 until the load is prepared, after every `setQueue`). Deactivating
+/// then stopped the running warm-up output and blocked the main queue about 550 ms (iPhone 15
+/// Pro: setActive(false) waits for the IO to stop) before the player was even created: the first
+/// sound after a queue change came about 0.66 s after the command instead of about 0.1 s. With a
+/// play intent it takes the app's session at once (the output keeps running, and the warm-up's
+/// mixing category never outlives the command); without one it is kept as it is. Android never
+/// stops its warm-up at the play command either (it ends it at playing), so both phones now
+/// behave the same.
+func audioSessionAction(warmUpHeld: Bool, meansToPlay: Bool, hasItem: Bool, playIntent: Bool) -> AudioSessionAction {
+    if warmUpHeld && !meansToPlay { return .warmUp }
+    if playIntent && (hasItem || warmUpHeld) { return .playback }
+    if !hasItem && !warmUpHeld { return .deactivate }
+    return .keep
 }
 
 /// What keeps the output running. The real one plays silence through an AVAudioEngine; tests use

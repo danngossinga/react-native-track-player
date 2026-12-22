@@ -930,21 +930,23 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         // the player plays: endOutputWarmUpIfPlaying). Held already while its start is queued.
         // Unless the player means to play (playerMeansToPlay): its own sound never plays in the
         // warm-up's mixing session.
-        if outputWarmUp.isHeld && !playerMeansToPlay() {
-            activateAudioSessionForWarmUp()
-            return
-        }
-        // activate the audio session when there is an item to be played
-        // and the player has been configured to start when it is ready loading.
-        if hasItem && playIntent {
-            activateAudioSessionForPlayback()
-            return
-        }
-        if !hasItem {
-            try? audioSessionController.deactivateSession()
-        }
+        // Activate the app's session when there is an item to be played and the player has been
+        // configured to start when it is ready loading, or when a tap's play comes while a press holds
+        // the warm-up and the track is not loaded yet (audioSessionAction says why). No item and
+        // no press: deactivate.
         // An item without play intent keeps the session as it is. After a press that turned into
         // a scroll, that is the warm-up's mixing session: it pauses nobody and plays nothing.
+        switch audioSessionAction(
+            warmUpHeld: outputWarmUp.isHeld,
+            meansToPlay: playerMeansToPlay(),
+            hasItem: hasItem,
+            playIntent: playIntent
+        ) {
+        case .warmUp: activateAudioSessionForWarmUp()
+        case .playback: activateAudioSessionForPlayback()
+        case .deactivate: try? audioSessionController.deactivateSession()
+        case .keep: break
+        }
     }
 
     @objc(isServiceRunning:rejecter:)
