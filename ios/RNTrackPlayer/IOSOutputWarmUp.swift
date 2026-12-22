@@ -49,6 +49,37 @@ func outputWarmUpWanted(playWhenReady: Bool, playing: Bool, settling: Bool) -> B
     !playing && !(playWhenReady && settling)
 }
 
+/// What `RNTrackPlayer.configureAudioSession` does with the audio session.
+enum AudioSessionAction: Equatable {
+    /// The warm-up's mixing session (a press holds the output, the player does not mean to play).
+    case warmUp
+    /// The app's own session: there is a track and the player means to play it.
+    case playback
+    /// No track and no press: give the session back, so another app may resume.
+    case deactivate
+    /// Leave the session as it is.
+    case keep
+}
+
+/// The session the player needs, read by `configureAudioSession`. `warmUpHeld`: a press holds
+/// the warm-up's output; `meansToPlay`: the player plays or means to play a track it settles
+/// (playerMeansToPlay); `hasItem`: the player has a track; `playIntent`: its play-when-ready.
+///
+/// A held warm-up with no track yet keeps the session (DJE-268, 2026-12-22): a tap's play
+/// command sets the play intent before its queue has a track, and deactivating then stopped the
+/// running warm-up output and blocked the main queue about 550 ms (measured on an iPhone 15 Pro:
+/// setActive(false) waits for the IO to stop) before the player was even created, so the first
+/// sound after an app launch came about 0.66 s after the command instead of about 0.1 s. Kept,
+/// the output stays on and the player's track gets the app's session as soon as it is there.
+/// Android has no such cost (giving audio focus back does not wait for the output), and the same
+/// order of events reaches the same end there: nothing to change on Android.
+func audioSessionAction(warmUpHeld: Bool, meansToPlay: Bool, hasItem: Bool, playIntent: Bool) -> AudioSessionAction {
+    if warmUpHeld && !meansToPlay { return .warmUp }
+    if hasItem && playIntent { return .playback }
+    if !hasItem && !warmUpHeld { return .deactivate }
+    return .keep
+}
+
 /// What keeps the output running. The real one plays silence through an AVAudioEngine; tests use
 /// a fake.
 protocol IOSSilentOutput: AnyObject {

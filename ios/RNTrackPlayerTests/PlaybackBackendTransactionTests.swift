@@ -1837,6 +1837,22 @@ final class OutputWarmUpTests: XCTestCase {
         XCTAssertFalse(outputWarmUpWanted(playWhenReady: true, playing: true, settling: false))
     }
 
+    // DJE-268 (2026-12-22, iPhone 15 Pro): a tap's play intent arrived before its track, the
+    // session was deactivated under the held warm-up and the main queue waited ~550 ms.
+    func testATapsPlayWithNoTrackYetKeepsTheWarmUpSession() {
+        XCTAssertEqual(audioSessionAction(warmUpHeld: true, meansToPlay: true, hasItem: false, playIntent: true), .keep)
+        XCTAssertEqual(audioSessionAction(warmUpHeld: true, meansToPlay: false, hasItem: false, playIntent: true), .warmUp)
+        XCTAssertEqual(audioSessionAction(warmUpHeld: true, meansToPlay: true, hasItem: true, playIntent: true), .playback)
+    }
+
+    func testTheSessionFollowsTheTrackWithoutAPress() {
+        XCTAssertEqual(audioSessionAction(warmUpHeld: false, meansToPlay: false, hasItem: false, playIntent: false), .deactivate)
+        XCTAssertEqual(audioSessionAction(warmUpHeld: false, meansToPlay: true, hasItem: false, playIntent: true), .deactivate)
+        XCTAssertEqual(audioSessionAction(warmUpHeld: false, meansToPlay: true, hasItem: true, playIntent: true), .playback)
+        XCTAssertEqual(audioSessionAction(warmUpHeld: false, meansToPlay: false, hasItem: true, playIntent: false), .keep)
+        XCTAssertEqual(audioSessionAction(warmUpHeld: true, meansToPlay: false, hasItem: true, playIntent: false), .warmUp)
+    }
+
     func testAnOutputTheSystemStoppedEndsItAndANewPressStartsItAgain() {
         let output = FakeOutput()
         let warmUp = IOSOutputWarmUp(output: output)
