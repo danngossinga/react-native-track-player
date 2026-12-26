@@ -2169,6 +2169,14 @@ extension PlaybackBackendTransactionTests {
         XCTAssertEqual(run(dog, 0, 8_000) { _ in self.stallSample(state: "playing") }, 1)
     }
 
+    func testStallWatchdogCountsSlowPlaybackAsSound() {
+        // Rate 0.1 with a 100 ms delay: samples every 250 ms, each moving 25 ms.
+        let dog = StallWatchdog { 100 }
+        for now in stride(from: 0, through: 10_000, by: 250) {
+            XCTAssertFalse(dog.onSample(nowMs: now, stallSample(state: "playing", positionMs: 30_000 + now / 10)))
+        }
+    }
+
     func testStallWatchdogLetsSoundGoOn() {
         let dog = StallWatchdog { 8_000 }
         XCTAssertEqual(run(dog, 0, 60_000) { self.stallSample(state: "playing", positionMs: 30_000 + $0) }, 0)
@@ -2229,7 +2237,7 @@ extension PlaybackBackendTransactionTests {
     func testStallWatchdogCancelsTheStopWhenThePlayMovedSinceTheSample() {
         let dog = StallWatchdog { 8_000 }
         let stuck = stallSample()
-        XCTAssertTrue(dog.isStillStuck(stuck, now: stallSample(positionMs: 30_020)))
+        XCTAssertTrue(dog.isStillStuck(stuck, now: stallSample(positionMs: 30_005)))
         XCTAssertFalse(dog.isStillStuck(stuck, now: stallSample(positionMs: 30_400)))
         XCTAssertFalse(dog.isStillStuck(stuck, now: stallSample(index: 1)))
         XCTAssertFalse(dog.isStillStuck(stuck, now: stallSample(wantsToPlay: false)))

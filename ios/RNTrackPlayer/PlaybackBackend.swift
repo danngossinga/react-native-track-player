@@ -1244,8 +1244,9 @@ final class StallWatchdog {
 
     /// States in which a fan who wants to play should hear sound (`State` raw values).
     static let activeStates: Set<String> = ["loading", "buffering", "ready", "playing"]
-    /// Less than this between two samples is not sound (clock jitter of a still player).
-    static let moveToleranceMs = 50
+    /// Less than this between two samples is not sound (rounding of a still player). Small, so
+    /// slow playback still counts: at rate 0.1 a 250 ms sample moves 25 ms (Codex on PR 28).
+    static let moveToleranceMs = 10
     static let minSampleMs = 250
     static let maxSampleMs = 1_000
 

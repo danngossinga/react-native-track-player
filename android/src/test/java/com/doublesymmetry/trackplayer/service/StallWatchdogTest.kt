@@ -49,6 +49,17 @@ class StallWatchdogTest {
     }
 
     @Test
+    fun slowPlaybackIsSoundToo() {
+        // Rate 0.1 with a 100 ms delay: samples every 250 ms, each moving 25 ms.
+        val dog = StallWatchdog { 100 }
+        var now = 0L
+        while (now <= 10_000) {
+            assertFalse(dog.onSample(now, sample(state = "playing", positionMs = 30_000 + now / 10)))
+            now += 250
+        }
+    }
+
+    @Test
     fun soundKeepsThePlayGoing() {
         val dog = StallWatchdog { 8_000 }
         assertEquals(0, dog.run(0, 60_000) { now -> sample(state = "playing", positionMs = 30_000 + now) })
@@ -117,7 +128,7 @@ class StallWatchdogTest {
     fun theStopIsCancelledWhenThePlayMovedSinceTheSample() {
         val dog = StallWatchdog { 8_000 }
         val stuck = sample()
-        assertTrue(dog.isStillStuck(stuck, sample(positionMs = 30_020)))
+        assertTrue(dog.isStillStuck(stuck, sample(positionMs = 30_005)))
         assertFalse(dog.isStillStuck(stuck, sample(positionMs = 30_400)))
         assertFalse(dog.isStillStuck(stuck, sample(index = 1)))
         assertFalse(dog.isStillStuck(stuck, sample(wantsToPlay = false)))

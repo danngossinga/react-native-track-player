@@ -41,6 +41,12 @@ internal fun androidXfadeLog(message: String) {
 
 internal interface AndroidCrossfadeEnginePort {
     val name: String
+    /**
+     * The system holds this engine's sound back (ExoPlayer's playback suppression, e.g. a call
+     * took audio focus): silence is expected, so the stall watchdog does not count it. Test
+     * engines are never suppressed.
+     */
+    val audioSuppressed: Boolean get() = false
     val positionMs: Long
     val durationMs: Long
     val bufferedMs: Long
@@ -126,6 +132,8 @@ internal class AndroidCrossfadeEngine(
     playBufferMs: Int = DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
     lightStartSegments: Int = LightStart.DEFAULT_START_SEGMENTS
 ) : AndroidCrossfadeEnginePort {
+    override val audioSuppressed: Boolean
+        get() = player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE
     private val httpDataSourceFactory = DefaultHttpDataSource.Factory()
     private val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
     private val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)

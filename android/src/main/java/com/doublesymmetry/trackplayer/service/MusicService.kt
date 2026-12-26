@@ -922,6 +922,8 @@ class MusicService : HeadlessJsTaskService() {
                 val ticket = facade.capturePhysicalRemoteTicket(identity) ?: return@launch
                 var routedBackendType: PlaybackBackendType? = null
                 val executed = facade.routePhysicalRemote(ticket) { backend ->
+                    // A notification or headset command is another play for the stall watchdog.
+                    commandGeneration++
                     command(backend as AndroidPlaybackBackendRouting)
                     routedBackendType = backend.type
                 }
@@ -1096,7 +1098,9 @@ class MusicService : HeadlessJsTaskService() {
         index = backend.currentIndex,
         positionMs = backend.positionMs,
         commandGeneration = commandGeneration,
-        interrupted = audioInterrupted
+        // The standard player says it with remote-duck; the crossfade engines hold their own
+        // audio focus, so their ExoPlayer suppression is read too.
+        interrupted = audioInterrupted || playbackOrchestrator?.audioSuppressed == true
     )
 
     /**

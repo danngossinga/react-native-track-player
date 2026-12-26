@@ -99,8 +99,11 @@ internal class StallWatchdog(private val stallStopMs: () -> Long) {
     companion object {
         /** States in which a fan who wants to play should hear sound (model.State values). */
         val ACTIVE_STATES = setOf("loading", "buffering", "ready", "playing")
-        /** Less than this between two samples is not sound (clock jitter of a still player). */
-        const val MOVE_TOLERANCE_MS = 50L
+        /**
+         * Less than this between two samples is not sound (rounding of a still player). Small, so
+         * slow playback still counts: at rate 0.1 a 250 ms sample moves 25 ms (Codex on PR 28).
+         */
+        const val MOVE_TOLERANCE_MS = 10L
         const val MIN_SAMPLE_MS = 250L
         const val MAX_SAMPLE_MS = 1_000L
     }
