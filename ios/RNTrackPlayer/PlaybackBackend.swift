@@ -1200,3 +1200,137 @@ final class IOSLightStart {
         return nil
     }
 }
+
+// MARK: - Stall watchdog (`stallStopMs`)
+
+/// The option that turns the stall watchdog on, its default (off) and the error code it reports:
+/// the same strings and default as Android (StallWatchdog.kt).
+let stallStopOptionKey = "stallStopMs"
+let stallStopDefaultMs = 0
+let stallStopErrorCode = "playback_stalled"
+
+/// Stops a play that has gone too long without sound (`stallStopMs`), on the native side.
+///
+/// Why: the phone can have a network while our servers stop answering. The player then waits
+/// with nothing to play, and the fan hears silence with no message. Dan chose "stop and tell"
+/// (DJE-268, 2026-12-26): after the configured wait the player pauses and reports
+/// `stallStopErrorCode`, which the app shows as "Connectez-vous à Internet". Native, because JS
+/// timers do not run while the app is in the background.
+///
+/// Same rules and numbers as Android's StallWatchdog (see its comment for the reasons):
+/// - it watches progress, not published states: the module samples (wants to play, state, track
+///   index, position) and the wait is "the fan wants to play, a track is active, and the position
+///   has not moved" (the crossfade player keeps publishing "playing" while one engine stalls);
+/// - sound, a seek, a skip or a pause start the count again, and so does any backend command
+///   (a new queue at the same index and position is another play);
+/// - a call or another app holding the audio (remote-duck paused) is not a stall;
+/// - before stopping, the caller checks `isStillStuck` in the same backend step as the pause;
+/// - off until the app sets `stallStopMs` (0); the delay is read at every sample (rule 13).
+///
+/// Not thread-safe: the module uses it on the main queue only (`isStillStuck` reads no state).
+final class StallWatchdog {
+    struct Sample: Equatable {
+        var wantsToPlay: Bool
+        /// `State` raw value of the player's own state.
+        var state: String
+        var index: Int
+        var positionMs: Int
+        /// The module's count of backend commands run: any command (a new queue, a play, a
+        /// skip...) makes it another play, even at the same index and position.
+        var commandGeneration: Int
+        /// A call or another app holds the audio (remote-duck paused): silence is expected.
+        var interrupted: Bool
+    }
+
+    /// States in which a fan who wants to play should hear sound (`State` raw values).
+    static let activeStates: Set<String> = ["loading", "buffering", "ready", "playing"]
+    /// Less than this between two samples is not sound (rounding of a still player). Small, so
+    /// slow playback still counts: at rate 0.1 a 250 ms sample moves 25 ms (Codex on PR 28).
+    static let moveToleranceMs = 10
+    static let minSampleMs = 250
+    static let maxSampleMs = 1_000
+
+    private let stallStopMs: () -> Int
+    private var stuckSince: Int?
+    private var stuckAt: Sample?
+
+    /// Whether a wait is being timed (for tests and logs).
+    var isTiming: Bool { stuckSince != nil }
+
+    init(stallStopMs: @escaping () -> Int) {
+        self.stallStopMs = stallStopMs
+    }
+
+    /// How often the module samples: often enough to stop within a quarter of the delay.
+    func sampleEveryMs() -> Int {
+        min(max(stallStopMs() / 4, Self.minSampleMs), Self.maxSampleMs)
+    }
+
+    /// Takes one sample at `nowMs`. Returns true when the play has been stuck for the whole delay:
+    /// the caller then stops it (after `isStillStuck`). The wait starts again after a stop.
+    func onSample(nowMs: Int, _ sample: Sample) -> Bool {
+        let delayMs = stallStopMs()
+        guard delayMs > 0, waits(sample) else {
+            reset()
+            return false
+        }
+        guard let previous = stuckAt, !moved(from: previous, to: sample) else {
+            stuckSince = nowMs
+            stuckAt = sample
+            return false
+        }
+        if nowMs - (stuckSince ?? nowMs) < delayMs { return false }
+        reset()
+        return true
+    }
+
+    /// Whether `now` is still the stuck play that `onSample` reported (same track, same place).
+    func isStillStuck(_ stuck: Sample, now: Sample) -> Bool {
+        waits(now) && !moved(from: stuck, to: now)
+    }
+
+    func reset() {
+        stuckSince = nil
+        stuckAt = nil
+    }
+
+    private func waits(_ sample: Sample) -> Bool {
+        sample.wantsToPlay && !sample.interrupted && Self.activeStates.contains(sample.state)
+    }
+
+    private func moved(from: Sample, to: Sample) -> Bool {
+        from.commandGeneration != to.commandGeneration || from.index != to.index
+            || abs(to.positionMs - from.positionMs) >= Self.moveToleranceMs
+    }
+}
+
+/// The module's count of backend commands run, bumped on the facade's queues and read when the
+/// stall watchdog samples, so it is locked.
+final class CommandGeneration {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
+    func bump() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+}
+
+/// Whether a call or another app holds the audio, written by the interruption handler and read
+/// when the stall watchdog samples, so it is locked.
+final class AudioInterruptionFlag {
+    private let lock = NSLock()
+    private var interrupted = false
+
+    var value: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return interrupted }
+        set { lock.lock(); interrupted = newValue; lock.unlock() }
+    }
+}

@@ -115,6 +115,9 @@ internal class AndroidPlaybackOrchestrator private constructor(
     )
 
     private var activeEngine = engineA
+
+    /** Either engine's sound is held back by the system (a call...): not a stall (StallWatchdog). */
+    val audioSuppressed: Boolean get() = engineA.audioSuppressed || engineB.audioSuppressed
     private var standbyEngine = engineB
     private var queue: List<TrackAudioItem> = emptyList()
     private var lastEmittedPlaybackState: AudioPlayerState? = null
