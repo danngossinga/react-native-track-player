@@ -144,11 +144,13 @@ export interface PlayerOptions {
    */
   playStartTimeoutMs?: number;
   /**
-   * iOS and Android, every backend: the longest, in milliseconds, a play may wait without sound
-   * (state `loading` or `buffering` while the player wants to play) before the player pauses and
-   * sends a `playback-error` with code `playback_stalled`. Timed natively, so it also works in the
-   * background, where JS timers stop. Off by default; once set, it can be changed but not turned
-   * back off. A new value applies to the next wait. Same bounds as `prepareTimeoutMs`.
+   * iOS and Android, every backend: the longest, in milliseconds, a play the fan wants may go
+   * without moving (loading, buffering, or a stalled engine still shown as playing) before the
+   * player pauses and sends a `playback-error` with code `playback_stalled`. Sampled natively
+   * (every quarter of the delay, 250 ms to 1 s), so it also works in the background, where JS
+   * timers stop. A pause, seek or skip starts the count again. Off by default; once set, it can be
+   * changed but not turned back off, and a new value applies at once. Same bounds as
+   * `prepareTimeoutMs`.
    */
   stallStopMs?: number;
   /**

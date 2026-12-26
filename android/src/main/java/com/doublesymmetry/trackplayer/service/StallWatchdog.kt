@@ -1,58 +1,96 @@
 package com.doublesymmetry.trackplayer.service
 
+import kotlin.math.abs
+
 /**
- * Stops a play that has waited too long without sound (`stallStopMs`), on the native side.
+ * Stops a play that has gone too long without sound (`stallStopMs`), on the native side.
  *
  * Why: the phone can have a network while our servers stop answering. The player then waits
- * ("loading" or "buffering") with nothing to play, and the fan hears silence with no message.
- * Dan chose "stop and tell" (DJE-268, 2026-12-26): after the configured wait the player pauses
- * and reports [STALL_STOP_ERROR_CODE], which the app shows as "Connectez-vous à Internet".
+ * with nothing to play, and the fan hears silence with no message. Dan chose "stop and tell"
+ * (DJE-268, 2026-12-26): after the configured wait the player pauses and reports
+ * [STALL_STOP_ERROR_CODE], which the app shows as "Connectez-vous à Internet".
  *
  * Why native: in the Android background, React Native's JS timers are paused, so a JS watchdog
- * would never fire while the screen is off. The service's main looper keeps running.
+ * would never fire while the screen is off. MusicService samples the player on its main looper.
  *
- * Choices a reader could not guess:
- * - It follows the published playback states only (every one passes through MusicService.emit),
- *   so the standard and the crossfade players are watched the same way, as on iOS.
- * - A new waiting state while the timer runs does not restart it: "loading" then "buffering" is
- *   one wait. Any other state (playing, paused, ready, ended, error...) ends the wait.
- * - When the timer fires, [onStall] still checks that the fan wants to play (playWhenReady):
- *   a player waiting while paused is not stopped and reports nothing.
- * - Off until the app sets `stallStopMs` ([DEFAULT_STALL_STOP_MS] = 0), so apps that never ask
- *   keep the old behaviour. The wait is read when it starts, so a new value applies to the next
- *   wait; the running one keeps its deadline.
+ * Choices a reader could not guess (review round 1 of the first, state-based version):
+ * - It watches PROGRESS, not published states. A crossfade player stalling mid-song can keep
+ *   publishing "playing" (iOS) or publish nothing new (Android), and a paused player can publish
+ *   "loading". So MusicService samples (wants to play, state, track index, position) every
+ *   [sampleEveryMs] and the wait is "the fan wants to play, a track is active, and the position
+ *   has not moved". Sound moves the position, a seek or a skip moves it or the index, and a pause
+ *   ends the wait: each starts the count again.
+ * - A pause in the middle ends the wait, so a play at 7.9 s of a paused wait gets its own full
+ *   delay.
+ * - Before stopping, the caller checks [isStillStuck] inside the same backend step as the pause,
+ *   so a skip, a seek or a start that came after the last sample is never paused.
+ * - Off until the app sets `stallStopMs` ([DEFAULT_STALL_STOP_MS] = 0). The delay is read at
+ *   every sample, so a new value applies at once (reactivity rule 13).
  *
- * Main thread only, like MusicService.emit.
+ * Not thread-safe: MusicService uses it on its main thread only. The iOS twin (PlaybackBackend.swift)
+ * follows the same rules with the same numbers.
  */
-internal class StallWatchdog(
-    private val stallStopMs: () -> Long,
-    /** Runs `action` after `delayMs` and returns a function that cancels it. */
-    private val schedule: (delayMs: Long, action: () -> Unit) -> () -> Unit,
-    private val onStall: () -> Unit
-) {
-    private var cancelTimer: (() -> Unit)? = null
+internal class StallWatchdog(private val stallStopMs: () -> Long) {
+    /** One look at the player. */
+    data class Sample(
+        val wantsToPlay: Boolean,
+        /** model.State value of the player's own state. */
+        val state: String,
+        val index: Int,
+        val positionMs: Long
+    )
+
+    private var stuckSince: Long? = null
+    private var stuckAt: Sample? = null
 
     /** Whether a wait is being timed (for tests and logs). */
-    val isTiming: Boolean get() = cancelTimer != null
+    val isTiming: Boolean get() = stuckSince != null
 
-    fun onPlaybackState(state: String?) {
-        if (state != null && state in WAITING_STATES) {
-            if (cancelTimer != null) return
-            val delayMs = stallStopMs()
-            if (delayMs <= 0L) return
-            cancelTimer = schedule(delayMs) {
-                cancelTimer = null
-                onStall()
-            }
-        } else {
-            cancelTimer?.invoke()
-            cancelTimer = null
+    /** How often MusicService samples: often enough to stop within a quarter of the delay. */
+    fun sampleEveryMs(): Long = (stallStopMs() / 4).coerceIn(MIN_SAMPLE_MS, MAX_SAMPLE_MS)
+
+    /**
+     * Takes one sample at [nowMs]. Returns true when the play has been stuck for the whole delay:
+     * the caller then stops it (after [isStillStuck]). The wait starts again after a stop.
+     */
+    fun onSample(nowMs: Long, sample: Sample): Boolean {
+        val delayMs = stallStopMs()
+        if (delayMs <= 0L || !waits(sample)) {
+            reset()
+            return false
         }
+        val previous = stuckAt
+        if (previous == null || moved(previous, sample)) {
+            stuckSince = nowMs
+            stuckAt = sample
+            return false
+        }
+        val since = stuckSince ?: nowMs
+        if (nowMs - since < delayMs) return false
+        reset()
+        return true
     }
 
+    /** Whether [now] is still the stuck play that [onSample] reported (same track, same place). */
+    fun isStillStuck(stuck: Sample, now: Sample): Boolean = waits(now) && !moved(stuck, now)
+
+    fun reset() {
+        stuckSince = null
+        stuckAt = null
+    }
+
+    private fun waits(sample: Sample) = sample.wantsToPlay && sample.state in ACTIVE_STATES
+
+    private fun moved(from: Sample, to: Sample) =
+        from.index != to.index || abs(to.positionMs - from.positionMs) >= MOVE_TOLERANCE_MS
+
     companion object {
-        /** The published states in which the player waits for sound (model.State values). */
-        val WAITING_STATES = setOf("loading", "buffering")
+        /** States in which a fan who wants to play should hear sound (model.State values). */
+        val ACTIVE_STATES = setOf("loading", "buffering", "ready", "playing")
+        /** Less than this between two samples is not sound (clock jitter of a still player). */
+        const val MOVE_TOLERANCE_MS = 50L
+        const val MIN_SAMPLE_MS = 250L
+        const val MAX_SAMPLE_MS = 1_000L
     }
 }
 

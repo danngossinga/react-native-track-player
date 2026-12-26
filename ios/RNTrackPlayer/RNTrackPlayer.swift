@@ -64,12 +64,12 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     private let outputWarmUpMaxHold = TimeoutSetting(optionKey: "outputWarmUpMaxMs", defaultMs: outputWarmUpMaxDefaultMs)
     /// The longest a play may wait without sound before it is stopped (`stallStopMs`, 0 = off).
     private let stallStop = TimeoutSetting(optionKey: stallStopOptionKey, defaultMs: stallStopDefaultMs)
-    /// Stops a play that waits too long without sound (StallWatchdog), fed by `emit`.
+    /// Stops a play that goes too long without sound (StallWatchdog). Main queue only.
     private lazy var stallWatchdog = StallWatchdog(
-        stallStopMs: { [weak self] in self?.stallStop.milliseconds ?? stallStopDefaultMs },
-        schedule: StallWatchdog.mainQueueSchedule,
-        onStall: { [weak self] in self?.stopStalledPlay() }
+        stallStopMs: { [weak self] in self?.stallStop.milliseconds ?? stallStopDefaultMs }
     )
+    /// Whether the sampling loop of `stallWatchdog` runs (main queue only).
+    private var stallSamplingStarted = false
     /// Silence on the output while a finger is on a song (time to first sound, step 5b;
     /// IOSOutputWarmUp). Its engine is built at the first press only.
     private let outputWarmUp: IOSOutputWarmUp = {
@@ -347,26 +347,71 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     }
 
     private func emit(event: EventType, body: Any? = nil) {
-        if event == EventType.PlaybackState {
-            // Every published state passes here (main thread), as on Android.
-            stallWatchdog.onPlaybackState((body as? [String: Any])?["state"] as? String)
-        }
         EventEmitter.shared.emit(event: event, body: body)
     }
 
-    /// The stall watchdog fired: pauses the play and reports `stallStopErrorCode`, only if the
-    /// fan still wants to play (read in the same serialized backend step as the pause, so a pause
-    /// or a skip that came meanwhile is not undone). The app shows "Connectez-vous à Internet".
-    private func stopStalledPlay() {
-        guard playbackBackendFacade != nil else { return }
+    /// Samples the player for `stallWatchdog` while the module lives, from the main queue (which
+    /// keeps running while audio plays in the background). Starts once the app sets a delay. A
+    /// sample is a plain read of the active backend.
+    private func startStallSampling() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard !stallSamplingStarted else { return }
+        stallSamplingStarted = true
+        scheduleStallSample()
+    }
+
+    private func scheduleStallSample() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(stallWatchdog.sampleEveryMs())) { [weak self] in
+            self?.takeStallSample()
+        }
+    }
+
+    private func takeStallSample() {
+        guard playbackBackendFacade != nil, stallStop.milliseconds > 0 else {
+            stallWatchdog.reset()
+            scheduleStallSample()
+            return
+        }
+        withActivePlaybackBackendRead({ Self.stallSample($0) }) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if case .success(let sample) = result,
+                   self.stallWatchdog.onSample(nowMs: Self.uptimeMs(), sample) {
+                    self.stopStalledPlay(sample)
+                }
+                self.scheduleStallSample()
+            }
+        }
+    }
+
+    private static func stallSample(_ backend: IOSPlaybackBackendRouting) -> StallWatchdog.Sample {
+        StallWatchdog.Sample(
+            wantsToPlay: backend.publicPlayWhenReady,
+            state: backend.playbackState.rawValue,
+            index: backend.currentIndex,
+            positionMs: Int((backend.position * 1000).rounded())
+        )
+    }
+
+    private static func uptimeMs() -> Int {
+        Int(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+    }
+
+    /// The play has been stuck for `stallStopMs`: pauses it and reports `stallStopErrorCode`,
+    /// only if it is still the same stuck play inside the same serialized backend step as the
+    /// pause, so a pause, skip, seek or start that came after the sample is not undone. The app
+    /// shows "Connectez-vous à Internet"; the next play starts as usual.
+    private func stopStalledPlay(_ stuck: StallWatchdog.Sample) {
         let waitedMs = stallStop.milliseconds
+        // isStillStuck reads no state of the watchdog, so it may run on the backend's queue.
+        let watchdog = stallWatchdog
         withActivePlaybackBackendSerialized({ backend -> Bool in
-            guard backend.publicPlayWhenReady else { return false }
+            guard watchdog.isStillStuck(stuck, now: Self.stallSample(backend)) else { return false }
             backend.pause()
             return true
         }) { [weak self] result in
             let stopped = (try? result.get()) ?? false
-            IOSPlaybackLog.log("stall_stop waitedMs=\(waitedMs) stopped=\(stopped)")
+            IOSPlaybackLog.log("stall_stop waitedMs=\(waitedMs) stopped=\(stopped) index=\(stuck.index) positionMs=\(stuck.positionMs)")
             guard stopped else { return }
             DispatchQueue.main.async {
                 self?.emit(event: EventType.PlaybackError, body: [
@@ -1094,6 +1139,9 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
             case false?: IOSPlaybackLog.log("\(setting.optionKey) ignored, kept \(setting.milliseconds)ms")
             case nil: break
             }
+        }
+        if stallStop.milliseconds > 0 {
+            DispatchQueue.main.async { [weak self] in self?.startStallSampling() }
         }
     }
 

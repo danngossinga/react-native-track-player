@@ -2137,95 +2137,86 @@ private final class FakeQueuedAudioPlayer: FakeAudioPlayer {
 
 // The stall watchdog (`stallStopMs`): the same cases and answers as Android's StallWatchdogTest.
 extension PlaybackBackendTransactionTests {
-    /// A fake clock standing in for the main queue.
-    private final class FakeTimers {
-        var now = 0
-        private var timers: [(id: Int, at: Int, action: () -> Void)] = []
-        private var nextId = 0
+    private func stallSample(
+        wantsToPlay: Bool = true, state: String = "buffering", index: Int = 0, positionMs: Int = 30_000
+    ) -> StallWatchdog.Sample {
+        StallWatchdog.Sample(wantsToPlay: wantsToPlay, state: state, index: index, positionMs: positionMs)
+    }
 
-        func schedule(delayMs: Int, action: @escaping () -> Void) -> () -> Void {
-            nextId += 1
-            let id = nextId
-            timers.append((id, now + delayMs, action))
-            return { [weak self] in self?.timers.removeAll { $0.id == id } }
+    /// Samples every second from `fromMs` to `toMs` included, and counts the stops asked.
+    private func run(_ dog: StallWatchdog, _ fromMs: Int, _ toMs: Int, _ at: (Int) -> StallWatchdog.Sample) -> Int {
+        var stops = 0
+        for now in stride(from: fromMs, through: toMs, by: 1_000) where dog.onSample(nowMs: now, at(now)) {
+            stops += 1
         }
-
-        func advance(_ ms: Int) {
-            now += ms
-            let due = timers.filter { $0.at <= now }
-            timers.removeAll { $0.at <= now }
-            due.forEach { $0.action() }
-        }
+        return stops
     }
 
-    private func makeWatchdog(_ delayMs: @escaping () -> Int, _ timers: FakeTimers, onStall: @escaping () -> Void) -> StallWatchdog {
-        StallWatchdog(stallStopMs: delayMs, schedule: timers.schedule, onStall: onStall)
-    }
-
-    func testStallWatchdogStopsAPlayThatWaitsTheWholeDelay() {
-        let timers = FakeTimers()
-        var stalls = 0
-        let dog = makeWatchdog({ 8_000 }, timers) { stalls += 1 }
-        dog.onPlaybackState("loading")
-        timers.advance(3_000)
-        // Loading then buffering is one wait: the deadline does not move.
-        dog.onPlaybackState("buffering")
-        timers.advance(4_999)
-        XCTAssertEqual(stalls, 0)
-        timers.advance(1)
-        XCTAssertEqual(stalls, 1)
-        XCTAssertFalse(dog.isTiming)
-    }
-
-    func testStallWatchdogEndsTheWaitOnSoundOrAnyOtherState() {
-        for state in ["playing", "paused", "ready", "stopped", "ended", "error", "none", nil] as [String?] {
-            let timers = FakeTimers()
-            var stalls = 0
-            let dog = makeWatchdog({ 8_000 }, timers) { stalls += 1 }
-            dog.onPlaybackState("buffering")
-            timers.advance(7_000)
-            dog.onPlaybackState(state)
-            timers.advance(10_000)
-            XCTAssertEqual(stalls, 0, "after \(state ?? "nil")")
-        }
-    }
-
-    func testStallWatchdogGivesANewWaitTheWholeDelayAgain() {
-        let timers = FakeTimers()
-        var stalls = 0
-        let dog = makeWatchdog({ 8_000 }, timers) { stalls += 1 }
-        dog.onPlaybackState("buffering")
-        timers.advance(7_000)
-        dog.onPlaybackState("playing")
-        dog.onPlaybackState("buffering")
-        timers.advance(7_999)
-        XCTAssertEqual(stalls, 0)
-        timers.advance(1)
-        XCTAssertEqual(stalls, 1)
-    }
-
-    func testStallWatchdogStaysOffUntilTheAppSetsADelay() {
-        let timers = FakeTimers()
-        var stalls = 0
-        let dog = makeWatchdog({ stallStopDefaultMs }, timers) { stalls += 1 }
-        dog.onPlaybackState("buffering")
-        XCTAssertFalse(dog.isTiming)
-        timers.advance(1_000_000)
-        XCTAssertEqual(stalls, 0)
-    }
-
-    func testStallWatchdogReadsTheDelayWhenAWaitStarts() {
-        let timers = FakeTimers()
-        var delayMs = 8_000
-        var stalls = 0
-        let dog = makeWatchdog({ delayMs }, timers) { stalls += 1 }
-        dog.onPlaybackState("buffering")
+    func testStallWatchdogStopsAPlayStuckForTheWholeDelay() {
+        let dog = StallWatchdog { 8_000 }
+        XCTAssertEqual(run(dog, 0, 7_000) { _ in self.stallSample() }, 0)
         XCTAssertTrue(dog.isTiming)
-        delayMs = 2_000
-        timers.advance(2_000)
-        XCTAssertEqual(stalls, 0)
-        timers.advance(6_000)
-        XCTAssertEqual(stalls, 1)
+        XCTAssertTrue(dog.onSample(nowMs: 8_000, stallSample()))
+        XCTAssertFalse(dog.isTiming)
+    }
+
+    func testStallWatchdogStopsACrossfadePlayerStuckWhilePublishingPlaying() {
+        let dog = StallWatchdog { 8_000 }
+        XCTAssertEqual(run(dog, 0, 8_000) { _ in self.stallSample(state: "playing") }, 1)
+    }
+
+    func testStallWatchdogLetsSoundGoOn() {
+        let dog = StallWatchdog { 8_000 }
+        XCTAssertEqual(run(dog, 0, 60_000) { self.stallSample(state: "playing", positionMs: 30_000 + $0) }, 0)
+    }
+
+    func testStallWatchdogEndsTheWaitOnPauseAndGivesALaterPlayTheWholeDelay() {
+        let dog = StallWatchdog { 8_000 }
+        XCTAssertEqual(run(dog, 0, 7_000) { _ in self.stallSample(wantsToPlay: false, state: "loading") }, 0)
+        XCTAssertFalse(dog.isTiming)
+        XCTAssertEqual(run(dog, 8_000, 15_000) { _ in self.stallSample() }, 0)
+        XCTAssertTrue(dog.onSample(nowMs: 16_000, stallSample()))
+    }
+
+    func testStallWatchdogStartsTheCountAgainOnASkipOrASeek() {
+        let dog = StallWatchdog { 8_000 }
+        XCTAssertEqual(run(dog, 0, 7_000) { _ in self.stallSample() }, 0)
+        XCTAssertFalse(dog.onSample(nowMs: 7_500, stallSample(index: 1, positionMs: 0)))
+        XCTAssertEqual(run(dog, 8_500, 15_000) { _ in self.stallSample(index: 1, positionMs: 0) }, 0)
+        XCTAssertFalse(dog.onSample(nowMs: 15_200, stallSample(index: 1, positionMs: 90_000)))
+    }
+
+    func testStallWatchdogIgnoresAFinishedOrFailedQueue() {
+        for state in ["ended", "stopped", "none", "error", "paused"] {
+            let dog = StallWatchdog { 8_000 }
+            XCTAssertEqual(run(dog, 0, 30_000) { _ in self.stallSample(state: state) }, 0, state)
+        }
+    }
+
+    func testStallWatchdogStaysOffUntilTheAppSetsADelayAndTakesANewOneAtOnce() {
+        var delayMs = stallStopDefaultMs
+        let dog = StallWatchdog { delayMs }
+        XCTAssertEqual(run(dog, 0, 60_000) { _ in self.stallSample() }, 0)
+        XCTAssertFalse(dog.isTiming)
+        delayMs = 8_000
+        XCTAssertEqual(run(dog, 61_000, 65_000) { _ in self.stallSample() }, 0)
+        delayMs = 3_000
+        XCTAssertTrue(dog.onSample(nowMs: 66_000, stallSample()))
+    }
+
+    func testStallWatchdogCancelsTheStopWhenThePlayMovedSinceTheSample() {
+        let dog = StallWatchdog { 8_000 }
+        let stuck = stallSample()
+        XCTAssertTrue(dog.isStillStuck(stuck, now: stallSample(positionMs: 30_020)))
+        XCTAssertFalse(dog.isStillStuck(stuck, now: stallSample(positionMs: 30_400)))
+        XCTAssertFalse(dog.isStillStuck(stuck, now: stallSample(index: 1)))
+        XCTAssertFalse(dog.isStillStuck(stuck, now: stallSample(wantsToPlay: false)))
+    }
+
+    func testStallWatchdogSamplesOftenEnoughForTheDelay() {
+        XCTAssertEqual(StallWatchdog { 8_000 }.sampleEveryMs(), 1_000)
+        XCTAssertEqual(StallWatchdog { 2_000 }.sampleEveryMs(), 500)
+        XCTAssertEqual(StallWatchdog { 100 }.sampleEveryMs(), 250)
     }
 
     func testStallWatchdogUsesTheSameOptionAndErrorCodeAsAndroid() {

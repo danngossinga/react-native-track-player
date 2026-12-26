@@ -6,102 +6,115 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The stall watchdog (StallWatchdog.kt): times a wait for sound from the published states and
- * stops the play once it lasts `stallStopMs`. A fake clock stands in for the main looper. The
- * iOS twin is PlaybackBackendTransactionTests' stall tests: same cases, same answers.
+ * The stall watchdog (StallWatchdog.kt): a play the fan wants, on an active track, whose position
+ * does not move for `stallStopMs` is reported stuck; sound, a seek, a skip or a pause start the
+ * count again. The iOS twin (PlaybackBackendTransactionTests, "StallWatchdog") has the same cases
+ * and answers.
  */
 class StallWatchdogTest {
-    private class FakeTimers {
-        var now = 0L
-        private val timers = mutableListOf<Pair<Long, () -> Unit>>()
-        fun schedule(delayMs: Long, action: () -> Unit): () -> Unit {
-            val timer = (now + delayMs) to action
-            timers += timer
-            return { timers.remove(timer) }
+    private fun sample(
+        wantsToPlay: Boolean = true,
+        state: String = "buffering",
+        index: Int = 0,
+        positionMs: Long = 30_000
+    ) = StallWatchdog.Sample(wantsToPlay, state, index, positionMs)
+
+    /** Samples every second from [fromMs] to [toMs] included, and counts the stops asked. */
+    private fun StallWatchdog.run(fromMs: Long, toMs: Long, at: (Long) -> StallWatchdog.Sample): Int {
+        var stops = 0
+        var now = fromMs
+        while (now <= toMs) {
+            if (onSample(now, at(now))) stops++
+            now += 1_000
         }
-        fun advance(ms: Long) {
-            now += ms
-            timers.filter { it.first <= now }.forEach { timers.remove(it); it.second() }
-        }
-    }
-
-    private fun watchdog(stallStopMs: Long, timers: FakeTimers, onStall: () -> Unit) =
-        StallWatchdog({ stallStopMs }, timers::schedule, onStall)
-
-    @Test
-    fun stopsAPlayThatWaitsTheWholeDelay() {
-        val timers = FakeTimers()
-        var stalls = 0
-        val dog = watchdog(8_000, timers) { stalls++ }
-        dog.onPlaybackState("loading")
-        timers.advance(3_000)
-        // Loading then buffering is one wait: the deadline does not move.
-        dog.onPlaybackState("buffering")
-        timers.advance(4_999)
-        assertEquals(0, stalls)
-        timers.advance(1)
-        assertEquals(1, stalls)
-        assertFalse(dog.isTiming)
+        return stops
     }
 
     @Test
-    fun soundOrAnyOtherStateEndsTheWait() {
-        for (state in listOf("playing", "paused", "ready", "stopped", "ended", "error", "none", null)) {
-            val timers = FakeTimers()
-            var stalls = 0
-            val dog = watchdog(8_000, timers) { stalls++ }
-            dog.onPlaybackState("buffering")
-            timers.advance(7_000)
-            dog.onPlaybackState(state)
-            timers.advance(10_000)
-            assertEquals("after $state", 0, stalls)
-        }
-    }
-
-    @Test
-    fun aNewWaitGetsTheWholeDelayAgain() {
-        val timers = FakeTimers()
-        var stalls = 0
-        val dog = watchdog(8_000, timers) { stalls++ }
-        dog.onPlaybackState("buffering")
-        timers.advance(7_000)
-        dog.onPlaybackState("playing")
-        dog.onPlaybackState("buffering")
-        timers.advance(7_999)
-        assertEquals(0, stalls)
-        timers.advance(1)
-        assertEquals(1, stalls)
-    }
-
-    @Test
-    fun staysOffUntilTheAppSetsADelay() {
-        val timers = FakeTimers()
-        var stalls = 0
-        val dog = watchdog(DEFAULT_STALL_STOP_MS, timers) { stalls++ }
-        dog.onPlaybackState("buffering")
-        assertFalse(dog.isTiming)
-        timers.advance(1_000_000)
-        assertEquals(0, stalls)
-    }
-
-    @Test
-    fun readsTheDelayWhenAWaitStarts() {
-        val timers = FakeTimers()
-        var delayMs = 8_000L
-        var stalls = 0
-        val dog = StallWatchdog({ delayMs }, timers::schedule) { stalls++ }
-        dog.onPlaybackState("buffering")
+    fun stopsAPlayStuckForTheWholeDelay() {
+        val dog = StallWatchdog { 8_000 }
+        assertEquals(0, dog.run(0, 7_000) { sample() })
         assertTrue(dog.isTiming)
-        delayMs = 2_000L
-        timers.advance(2_000)
-        assertEquals(0, stalls)
-        timers.advance(6_000)
-        assertEquals(1, stalls)
+        assertTrue(dog.onSample(8_000, sample()))
+        assertFalse(dog.isTiming)
+    }
+
+    @Test
+    fun aCrossfadePlayerStuckWhilePublishingPlayingIsStoppedToo() {
+        // iOS crossfade maps a stalled single engine to "playing": progress decides, not the state.
+        val dog = StallWatchdog { 8_000 }
+        assertEquals(1, dog.run(0, 8_000) { sample(state = "playing") })
+    }
+
+    @Test
+    fun soundKeepsThePlayGoing() {
+        val dog = StallWatchdog { 8_000 }
+        assertEquals(0, dog.run(0, 60_000) { now -> sample(state = "playing", positionMs = 30_000 + now) })
+    }
+
+    @Test
+    fun aPauseEndsTheWaitAndALaterPlayGetsTheWholeDelay() {
+        val dog = StallWatchdog { 8_000 }
+        assertEquals(0, dog.run(0, 7_000) { sample(wantsToPlay = false, state = "loading") })
+        assertFalse(dog.isTiming)
+        // Played at 7.9 s of a paused wait: not stopped 0.1 s later, its own 8 s count.
+        assertEquals(0, dog.run(8_000, 15_000) { sample() })
+        assertTrue(dog.onSample(16_000, sample()))
+    }
+
+    @Test
+    fun aSkipOrASeekStartsTheCountAgain() {
+        val dog = StallWatchdog { 8_000 }
+        assertEquals(0, dog.run(0, 7_000) { sample() })
+        assertFalse(dog.onSample(7_500, sample(index = 1, positionMs = 0)))
+        assertEquals(0, dog.run(8_500, 15_000) { sample(index = 1, positionMs = 0) })
+        assertFalse(dog.onSample(15_200, sample(index = 1, positionMs = 90_000)))
+    }
+
+    @Test
+    fun aFinishedOrFailedQueueIsNotAStall() {
+        for (state in listOf("ended", "stopped", "none", "error", "paused")) {
+            val dog = StallWatchdog { 8_000 }
+            assertEquals(state, 0, dog.run(0, 30_000) { sample(state = state) })
+        }
+    }
+
+    @Test
+    fun staysOffUntilTheAppSetsADelayAndTakesANewOneAtOnce() {
+        var delayMs = DEFAULT_STALL_STOP_MS
+        val dog = StallWatchdog { delayMs }
+        assertEquals(0, dog.run(0, 60_000) { sample() })
+        assertFalse(dog.isTiming)
+        delayMs = 8_000
+        assertEquals(0, dog.run(61_000, 65_000) { sample() })
+        delayMs = 3_000
+        assertTrue(dog.onSample(66_000, sample()))
+    }
+
+    @Test
+    fun theStopIsCancelledWhenThePlayMovedSinceTheSample() {
+        val dog = StallWatchdog { 8_000 }
+        val stuck = sample()
+        assertTrue(dog.isStillStuck(stuck, sample(positionMs = 30_020)))
+        assertFalse(dog.isStillStuck(stuck, sample(positionMs = 30_400)))
+        assertFalse(dog.isStillStuck(stuck, sample(index = 1)))
+        assertFalse(dog.isStillStuck(stuck, sample(wantsToPlay = false)))
+    }
+
+    @Test
+    fun samplesOftenEnoughForTheDelay() {
+        assertEquals(1_000L, StallWatchdog { 8_000 }.sampleEveryMs())
+        assertEquals(500L, StallWatchdog { 2_000 }.sampleEveryMs())
+        assertEquals(250L, StallWatchdog { 100 }.sampleEveryMs())
     }
 
     @Test
     fun usesTheSameOptionAndErrorCodeAsIOS() {
         assertEquals("stallStopMs", STALL_STOP_KEY)
         assertEquals("playback_stalled", STALL_STOP_ERROR_CODE)
+        val setting = TimeoutSetting(DEFAULT_STALL_STOP_MS)
+        assertEquals(0L, setting.milliseconds)
+        assertTrue(setting.apply(8_000))
+        assertEquals(8_000L, setting.milliseconds)
     }
 }

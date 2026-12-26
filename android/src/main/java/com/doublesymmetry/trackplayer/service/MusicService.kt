@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.SystemClock
 import android.support.v4.media.RatingCompat
 import androidx.annotation.MainThread
 import androidx.core.app.NotificationCompat
@@ -96,21 +97,10 @@ class MusicService : HeadlessJsTaskService() {
     private val outputWarmUpMaxHold = TimeoutSetting(DEFAULT_OUTPUT_WARM_UP_MAX_MS)
     /** The longest a play may wait without sound before it is stopped (`stallStopMs`, 0 = off). */
     private val stallStop = TimeoutSetting(DEFAULT_STALL_STOP_MS)
-    /**
-     * Stops a play that waits too long without sound (StallWatchdog). Fed by [emit]; it runs on
-     * the main looper, which keeps running in the background where JS timers stop.
-     */
-    private val stallWatchdog = StallWatchdog(
-        stallStopMs = { stallStop.milliseconds },
-        schedule = { delayMs, action ->
-            val job = scope.launch {
-                delay(delayMs)
-                action()
-            }
-            ({ job.cancel() })
-        },
-        onStall = { scope.launch { stopStalledPlay() } }
-    )
+    /** Stops a play that goes too long without sound (StallWatchdog), sampled by [stallSampling]. */
+    private val stallWatchdog = StallWatchdog { stallStop.milliseconds }
+    /** The sampling loop of [stallWatchdog], on the main looper; runs only once the app set a delay. */
+    private var stallSampling: Job? = null
     /** The output warm-up's own thread (OutputWarmUp): its track starts and stops there. */
     private val outputWarmUpThread: HandlerThread by lazy {
         HandlerThread("rntp-output-warm-up").apply { start() }
@@ -702,6 +692,7 @@ class MusicService : HeadlessJsTaskService() {
         applyTimeout(options, STANDARD_SEEK_TIMEOUT_KEY, standardSeekTimeout)
         applyTimeout(options, OUTPUT_WARM_UP_MAX_KEY, outputWarmUpMaxHold)
         applyTimeout(options, STALL_STOP_KEY, stallStop)
+        if (stallStop.milliseconds > 0L) startStallSampling()
     }
 
     private fun applyTimeout(options: Bundle?, key: String, setting: TimeoutSetting) {
@@ -1066,24 +1057,56 @@ class MusicService : HeadlessJsTaskService() {
         }
     }
 
-    @MainThread
     /**
-     * The stall watchdog fired: pauses the play and reports [STALL_STOP_ERROR_CODE], only if the
-     * fan still wants to play (read in the same backend step as the pause, so a pause or a skip
-     * that came meanwhile is not undone). The app shows "Connectez-vous à Internet"; the next
-     * play starts as usual.
+     * Samples the player for [stallWatchdog] until the service is destroyed (its scope). A
+     * sample is a plain read of the active backend (no snapshot, which rewrites the queue store).
      */
-    private suspend fun stopStalledPlay() {
-        if (playbackBackendFacade == null) return
+    @MainThread
+    private fun startStallSampling() {
+        if (stallSampling?.isActive == true) return
+        stallSampling = scope.launch {
+            while (isActive) {
+                delay(stallWatchdog.sampleEveryMs())
+                if (playbackBackendFacade == null) continue
+                try {
+                    val sample = withActivePlaybackBackendRead { stallSample(it) }
+                    if (stallWatchdog.onSample(SystemClock.elapsedRealtime(), sample)) {
+                        stopStalledPlay(sample)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    // A backend switch or a teardown in progress: the next sample tries again.
+                    androidXfadeLog("stall_sample_failed error=${error.javaClass.simpleName}")
+                }
+            }
+        }
+    }
+
+    private fun stallSample(backend: AndroidPlaybackBackendRouting) = StallWatchdog.Sample(
+        wantsToPlay = backend.playWhenReady,
+        state = backend.playbackState.asLibState.state,
+        index = backend.currentIndex,
+        positionMs = backend.positionMs
+    )
+
+    /**
+     * The play has been stuck for `stallStopMs`: pauses it and reports [STALL_STOP_ERROR_CODE],
+     * only if it is still the same stuck play inside the same backend step as the pause, so a
+     * pause, skip, seek or start that came after the sample is not undone. The app shows
+     * "Connectez-vous à Internet"; the next play starts as usual.
+     */
+    @MainThread
+    private suspend fun stopStalledPlay(stuck: StallWatchdog.Sample) {
         val stopped = withActivePlaybackBackend { backend ->
-            if (!backend.snapshot().playWhenReady) return@withActivePlaybackBackend false
+            if (!stallWatchdog.isStillStuck(stuck, stallSample(backend))) return@withActivePlaybackBackend false
             backend.pause()
             if (backend.type == PlaybackBackendType.PING_PONG) {
                 refreshOrchestratedMediaSurface(reason = "stall-stop")
             }
             true
         }
-        androidXfadeLog("stall_stop waitedMs=${stallStop.milliseconds} stopped=$stopped")
+        androidXfadeLog("stall_stop waitedMs=${stallStop.milliseconds} stopped=$stopped index=${stuck.index} positionMs=${stuck.positionMs}")
         if (stopped) {
             emit(MusicEvents.PLAYBACK_ERROR, Bundle().apply {
                 putString("code", STALL_STOP_ERROR_CODE)
@@ -1092,6 +1115,7 @@ class MusicService : HeadlessJsTaskService() {
         }
     }
 
+    @MainThread
     suspend fun pause() {
         withActivePlaybackBackend { backend ->
             backend.pause()
@@ -1692,9 +1716,6 @@ class MusicService : HeadlessJsTaskService() {
             outputWarmUpLazy.isInitialized() && !outputWarmUpClosed
         ) {
             outputWarmUp.release("player_playing")
-        }
-        if (event == MusicEvents.PLAYBACK_STATE) {
-            stallWatchdog.onPlaybackState(data?.getString(STATE_KEY))
         }
         val intent = Intent(MusicEvents.EVENT_INTENT).apply {
             putExtra("event", event)

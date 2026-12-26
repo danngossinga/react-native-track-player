@@ -1209,64 +1209,88 @@ let stallStopOptionKey = "stallStopMs"
 let stallStopDefaultMs = 0
 let stallStopErrorCode = "playback_stalled"
 
-/// Stops a play that has waited too long without sound (`stallStopMs`), on the native side.
+/// Stops a play that has gone too long without sound (`stallStopMs`), on the native side.
 ///
 /// Why: the phone can have a network while our servers stop answering. The player then waits
-/// ("loading" or "buffering") with nothing to play, and the fan hears silence with no message.
-/// Dan chose "stop and tell" (DJE-268, 2026-12-26): after the configured wait the player pauses
-/// and reports `stallStopErrorCode`, which the app shows as "Connectez-vous à Internet". Native,
-/// because JS timers do not run while the app is in the background.
+/// with nothing to play, and the fan hears silence with no message. Dan chose "stop and tell"
+/// (DJE-268, 2026-12-26): after the configured wait the player pauses and reports
+/// `stallStopErrorCode`, which the app shows as "Connectez-vous à Internet". Native, because JS
+/// timers do not run while the app is in the background.
 ///
-/// Same rules as Android's StallWatchdog:
-/// - it follows the published playback states only (every one passes through the module's
-///   `emit`), so the standard and the crossfade players are watched the same way;
-/// - "loading" then "buffering" is one wait; any other state ends it;
-/// - `onStall` still checks that the fan wants to play before pausing;
-/// - off until the app sets `stallStopMs` (0); the delay is read when a wait starts.
+/// Same rules and numbers as Android's StallWatchdog (see its comment for the reasons):
+/// - it watches progress, not published states: the module samples (wants to play, state, track
+///   index, position) and the wait is "the fan wants to play, a track is active, and the position
+///   has not moved" (the crossfade player keeps publishing "playing" while one engine stalls);
+/// - sound, a seek, a skip or a pause start the count again;
+/// - before stopping, the caller checks `isStillStuck` in the same backend step as the pause;
+/// - off until the app sets `stallStopMs` (0); the delay is read at every sample (rule 13).
 ///
-/// Main thread only, like the module's `emit`.
+/// Not thread-safe: the module uses it on the main queue only.
 final class StallWatchdog {
-    /// The published states in which the player waits for sound (`State` raw values).
-    static let waitingStates: Set<String> = ["loading", "buffering"]
+    struct Sample: Equatable {
+        var wantsToPlay: Bool
+        /// `State` raw value of the player's own state.
+        var state: String
+        var index: Int
+        var positionMs: Int
+    }
+
+    /// States in which a fan who wants to play should hear sound (`State` raw values).
+    static let activeStates: Set<String> = ["loading", "buffering", "ready", "playing"]
+    /// Less than this between two samples is not sound (clock jitter of a still player).
+    static let moveToleranceMs = 50
+    static let minSampleMs = 250
+    static let maxSampleMs = 1_000
 
     private let stallStopMs: () -> Int
-    private let schedule: (_ delayMs: Int, _ action: @escaping () -> Void) -> () -> Void
-    private let onStall: () -> Void
-    private var cancelTimer: (() -> Void)?
+    private var stuckSince: Int?
+    private var stuckAt: Sample?
 
     /// Whether a wait is being timed (for tests and logs).
-    var isTiming: Bool { cancelTimer != nil }
+    var isTiming: Bool { stuckSince != nil }
 
-    /// `schedule` runs `action` after `delayMs` and returns a function that cancels it.
-    init(
-        stallStopMs: @escaping () -> Int,
-        schedule: @escaping (_ delayMs: Int, _ action: @escaping () -> Void) -> () -> Void,
-        onStall: @escaping () -> Void
-    ) {
+    init(stallStopMs: @escaping () -> Int) {
         self.stallStopMs = stallStopMs
-        self.schedule = schedule
-        self.onStall = onStall
     }
 
-    func onPlaybackState(_ state: String?) {
-        if let state, Self.waitingStates.contains(state) {
-            if cancelTimer != nil { return }
-            let delayMs = stallStopMs()
-            if delayMs <= 0 { return }
-            cancelTimer = schedule(delayMs) { [weak self] in
-                self?.cancelTimer = nil
-                self?.onStall()
-            }
-        } else {
-            cancelTimer?()
-            cancelTimer = nil
+    /// How often the module samples: often enough to stop within a quarter of the delay.
+    func sampleEveryMs() -> Int {
+        min(max(stallStopMs() / 4, Self.minSampleMs), Self.maxSampleMs)
+    }
+
+    /// Takes one sample at `nowMs`. Returns true when the play has been stuck for the whole delay:
+    /// the caller then stops it (after `isStillStuck`). The wait starts again after a stop.
+    func onSample(nowMs: Int, _ sample: Sample) -> Bool {
+        let delayMs = stallStopMs()
+        guard delayMs > 0, waits(sample) else {
+            reset()
+            return false
         }
+        guard let previous = stuckAt, !moved(from: previous, to: sample) else {
+            stuckSince = nowMs
+            stuckAt = sample
+            return false
+        }
+        if nowMs - (stuckSince ?? nowMs) < delayMs { return false }
+        reset()
+        return true
     }
 
-    /// Schedules on the main queue: it keeps running while the app plays in the background.
-    static func mainQueueSchedule(delayMs: Int, action: @escaping () -> Void) -> () -> Void {
-        let item = DispatchWorkItem(block: action)
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: item)
-        return { item.cancel() }
+    /// Whether `now` is still the stuck play that `onSample` reported (same track, same place).
+    func isStillStuck(_ stuck: Sample, now: Sample) -> Bool {
+        waits(now) && !moved(from: stuck, to: now)
+    }
+
+    func reset() {
+        stuckSince = nil
+        stuckAt = nil
+    }
+
+    private func waits(_ sample: Sample) -> Bool {
+        sample.wantsToPlay && Self.activeStates.contains(sample.state)
+    }
+
+    private func moved(from: Sample, to: Sample) -> Bool {
+        from.index != to.index || abs(to.positionMs - from.positionMs) >= Self.moveToleranceMs
     }
 }
