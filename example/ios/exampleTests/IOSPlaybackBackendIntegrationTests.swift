@@ -2297,6 +2297,9 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         let center = MPRemoteCommandCenter.shared()
         let player = QueuedAudioPlayer()
         XCTAssertNil(player.currentItem)
+        // Off first: a fresh centre's commands may start enabled, which would hide the bug.
+        center.playCommand.isEnabled = false
+        center.pauseCommand.isEnabled = false
 
         player.applyRemoteCommands([.play, .pause])
         XCTAssertTrue(center.playCommand.isEnabled)
