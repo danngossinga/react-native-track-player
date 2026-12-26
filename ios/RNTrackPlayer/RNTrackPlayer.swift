@@ -569,7 +569,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
             configurePlayerEvents(committed)
             committed.automaticallyUpdateNowPlayingInfo = autoUpdateNowPlayingInfo
             configureRemoteCommandHandlers(committed, kind: .standard, identity: committed)
-            committed.remoteCommands = configuredRemoteCommands
+            committed.applyRemoteCommands(configuredRemoteCommands)
             if autoUpdateNowPlayingInfo {
                 committed.loadNowPlayingMetaValues()
             }
@@ -587,7 +587,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
             committed.delegate = self
             queuePlayer.automaticallyUpdateNowPlayingInfo = false
             configureRemoteCommandHandlers(queuePlayer, kind: .pingPong, identity: committed)
-            queuePlayer.remoteCommands = configuredRemoteCommands
+            queuePlayer.applyRemoteCommands(configuredRemoteCommands)
             refreshRemoteCommandAvailability(
                 kind: .pingPong,
                 sourcePlayer: queuePlayer,
@@ -1088,7 +1088,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
             }
         configuredCapabilityValues = Set(capabilitiesStr)
         configuredRemoteCommands = remoteCommands
-        player.remoteCommands = remoteCommands
+        player.applyRemoteCommands(remoteCommands)
         refreshRemoteCommandAvailability()
 
         configureProgressUpdateEvent(

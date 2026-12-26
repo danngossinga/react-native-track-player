@@ -570,7 +570,7 @@ final class StandardPlaybackBackend: IOSPlaybackBackendRouting {
     }
 
     func suspendControlSurface() throws {
-        player.remoteCommands = []
+        player.applyRemoteCommands([])
         controlSurfaceRelinquished = true
     }
 
@@ -588,7 +588,7 @@ final class StandardPlaybackBackend: IOSPlaybackBackendRouting {
 
     func relinquishExclusiveControlSurfaceBeforeCommit() throws {
         if !controlSurfaceRelinquished {
-            player.remoteCommands = []
+            player.applyRemoteCommands([])
             controlSurfaceRelinquished = true
         }
     }
@@ -656,7 +656,7 @@ final class StandardPlaybackBackend: IOSPlaybackBackendRouting {
             cancelPendingSeeks()
             isAuthoritative = false
             if !controlSurfaceRelinquished {
-                player.remoteCommands = []
+                player.applyRemoteCommands([])
             }
             onDisposed(player)
         }
