@@ -2289,6 +2289,24 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertEqual(facade.currentBackend.kind.rawValue, PlaybackBackendKind.pingPong.rawValue)
     }
 
+    // Under crossfade the shared player never holds an item. SwiftAudioEx registers
+    // `remoteCommands` with iOS only for a player with an item, so the app was never shown
+    // in Control Center or on the lock screen (Dan's iPhone, 2026-12-26).
+    // `applyRemoteCommands` registers them, and an empty list gives them up, item or not.
+    func test_emptySharedPlayerRegistersAndGivesUpItsRemoteCommands() throws {
+        let center = MPRemoteCommandCenter.shared()
+        let player = QueuedAudioPlayer()
+        XCTAssertNil(player.currentItem)
+
+        player.applyRemoteCommands([.play, .pause])
+        XCTAssertTrue(center.playCommand.isEnabled)
+        XCTAssertTrue(center.pauseCommand.isEnabled)
+
+        player.applyRemoteCommands([])
+        XCTAssertFalse(center.playCommand.isEnabled)
+        XCTAssertFalse(center.pauseCommand.isEnabled)
+    }
+
     func test_uncommittedRealPingPongCandidateDoesNotOwnSharedControlSurface() throws {
         let player = QueuedAudioPlayer()
         player.remoteCommands = [.play, .pause]
