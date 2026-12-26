@@ -161,8 +161,8 @@ assert(
 );
 assert(
   player.includes('configuredRemoteCommands = remoteCommands') &&
-    player.includes('committed.remoteCommands = configuredRemoteCommands') &&
-    player.includes('queuePlayer.remoteCommands = configuredRemoteCommands'),
+    player.includes('committed.applyRemoteCommands(configuredRemoteCommands)') &&
+    player.includes('queuePlayer.applyRemoteCommands(configuredRemoteCommands)'),
   'iOS remote command configuration must replay on every committed backend generation.'
 );
 assert(

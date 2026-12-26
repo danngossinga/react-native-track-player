@@ -11,6 +11,12 @@
 //  never receives the tracks: any item added to it made it load the current track on
 //  its own muted AVPlayer, which downloaded the start of every track twice.
 //
+//  Because that player stays empty, its remote commands are applied with
+//  `applyRemoteCommands` (end of file), never by setting `remoteCommands` alone:
+//  SwiftAudioEx 1.1.0 registers them with iOS only for a player that holds an item
+//  (AudioPlayer.remoteCommands didSet), so under crossfade iOS had no command handler
+//  and never showed the app in Control Center or on the lock screen (2026-12-26).
+//
 
 import Foundation
 import SwiftAudioEx
@@ -192,7 +198,7 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
     }
 
     func suspendControlSurface() throws {
-        player.remoteCommands = []
+        player.applyRemoteCommands([])
         controlSurfaceRelinquished = true
     }
 
@@ -210,7 +216,7 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
 
     func relinquishExclusiveControlSurfaceBeforeCommit() throws {
         if !controlSurfaceRelinquished {
-            player.remoteCommands = []
+            player.applyRemoteCommands([])
             controlSurfaceRelinquished = true
         }
     }
@@ -274,7 +280,7 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
         let wasAuthoritative = isAuthoritative
         isAuthoritative = false
         if wasAuthoritative && !controlSurfaceRelinquished {
-            player.remoteCommands = []
+            player.applyRemoteCommands([])
         }
         onDisposed(orchestrator, player)
         orchestrator.stop()
@@ -479,5 +485,25 @@ final class IOSPlaybackBackendFactory: PlaybackBackendFactory {
 
     func create(_ kind: PlaybackBackendKind) -> PlaybackBackend {
         return createBackend(kind)
+    }
+}
+
+/// Lets the RNTrackPlayer module reach SwiftAudioEx's command-centre sync without its
+/// deprecation warning: the library deprecates it in favour of setting `remoteCommands`,
+/// which does nothing on a player with no item (see the file header).
+private protocol RemoteCommandCentreSync {
+    func syncRemoteCommandsWithCommandCenter()
+}
+
+extension AudioPlayer: RemoteCommandCentreSync {}
+
+extension AudioPlayer {
+    /// Sets the player's remote commands and registers them with iOS at once, item or not:
+    /// enables the listed commands with this player's handlers and disables the others it
+    /// had enabled (an empty list gives the control surface up). The same commands the
+    /// library would apply when an item loads (Djeeloo's tracks are not RemoteCommandable).
+    func applyRemoteCommands(_ commands: [RemoteCommand]) {
+        remoteCommands = commands
+        (self as RemoteCommandCentreSync).syncRemoteCommandsWithCommandCenter()
     }
 }
