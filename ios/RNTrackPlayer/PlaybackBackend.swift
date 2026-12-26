@@ -1200,3 +1200,73 @@ final class IOSLightStart {
         return nil
     }
 }
+
+// MARK: - Stall watchdog (`stallStopMs`)
+
+/// The option that turns the stall watchdog on, its default (off) and the error code it reports:
+/// the same strings and default as Android (StallWatchdog.kt).
+let stallStopOptionKey = "stallStopMs"
+let stallStopDefaultMs = 0
+let stallStopErrorCode = "playback_stalled"
+
+/// Stops a play that has waited too long without sound (`stallStopMs`), on the native side.
+///
+/// Why: the phone can have a network while our servers stop answering. The player then waits
+/// ("loading" or "buffering") with nothing to play, and the fan hears silence with no message.
+/// Dan chose "stop and tell" (DJE-268, 2026-12-26): after the configured wait the player pauses
+/// and reports `stallStopErrorCode`, which the app shows as "Connectez-vous à Internet". Native,
+/// because JS timers do not run while the app is in the background.
+///
+/// Same rules as Android's StallWatchdog:
+/// - it follows the published playback states only (every one passes through the module's
+///   `emit`), so the standard and the crossfade players are watched the same way;
+/// - "loading" then "buffering" is one wait; any other state ends it;
+/// - `onStall` still checks that the fan wants to play before pausing;
+/// - off until the app sets `stallStopMs` (0); the delay is read when a wait starts.
+///
+/// Main thread only, like the module's `emit`.
+final class StallWatchdog {
+    /// The published states in which the player waits for sound (`State` raw values).
+    static let waitingStates: Set<String> = ["loading", "buffering"]
+
+    private let stallStopMs: () -> Int
+    private let schedule: (_ delayMs: Int, _ action: @escaping () -> Void) -> () -> Void
+    private let onStall: () -> Void
+    private var cancelTimer: (() -> Void)?
+
+    /// Whether a wait is being timed (for tests and logs).
+    var isTiming: Bool { cancelTimer != nil }
+
+    /// `schedule` runs `action` after `delayMs` and returns a function that cancels it.
+    init(
+        stallStopMs: @escaping () -> Int,
+        schedule: @escaping (_ delayMs: Int, _ action: @escaping () -> Void) -> () -> Void,
+        onStall: @escaping () -> Void
+    ) {
+        self.stallStopMs = stallStopMs
+        self.schedule = schedule
+        self.onStall = onStall
+    }
+
+    func onPlaybackState(_ state: String?) {
+        if let state, Self.waitingStates.contains(state) {
+            if cancelTimer != nil { return }
+            let delayMs = stallStopMs()
+            if delayMs <= 0 { return }
+            cancelTimer = schedule(delayMs) { [weak self] in
+                self?.cancelTimer = nil
+                self?.onStall()
+            }
+        } else {
+            cancelTimer?()
+            cancelTimer = nil
+        }
+    }
+
+    /// Schedules on the main queue: it keeps running while the app plays in the background.
+    static func mainQueueSchedule(delayMs: Int, action: @escaping () -> Void) -> () -> Void {
+        let item = DispatchWorkItem(block: action)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: item)
+        return { item.cancel() }
+    }
+}

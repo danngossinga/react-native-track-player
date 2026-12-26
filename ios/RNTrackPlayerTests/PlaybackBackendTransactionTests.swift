@@ -2134,3 +2134,106 @@ private final class FakeQueuedAudioPlayer: FakeAudioPlayer {
     static var lastWrapper: FakeAVPlayerWrapper?
     let queue: [Int] = []
 }
+
+// The stall watchdog (`stallStopMs`): the same cases and answers as Android's StallWatchdogTest.
+extension PlaybackBackendTransactionTests {
+    /// A fake clock standing in for the main queue.
+    private final class FakeTimers {
+        var now = 0
+        private var timers: [(id: Int, at: Int, action: () -> Void)] = []
+        private var nextId = 0
+
+        func schedule(delayMs: Int, action: @escaping () -> Void) -> () -> Void {
+            nextId += 1
+            let id = nextId
+            timers.append((id, now + delayMs, action))
+            return { [weak self] in self?.timers.removeAll { $0.id == id } }
+        }
+
+        func advance(_ ms: Int) {
+            now += ms
+            let due = timers.filter { $0.at <= now }
+            timers.removeAll { $0.at <= now }
+            due.forEach { $0.action() }
+        }
+    }
+
+    private func makeWatchdog(_ delayMs: @escaping () -> Int, _ timers: FakeTimers, onStall: @escaping () -> Void) -> StallWatchdog {
+        StallWatchdog(stallStopMs: delayMs, schedule: timers.schedule, onStall: onStall)
+    }
+
+    func testStallWatchdogStopsAPlayThatWaitsTheWholeDelay() {
+        let timers = FakeTimers()
+        var stalls = 0
+        let dog = makeWatchdog({ 8_000 }, timers) { stalls += 1 }
+        dog.onPlaybackState("loading")
+        timers.advance(3_000)
+        // Loading then buffering is one wait: the deadline does not move.
+        dog.onPlaybackState("buffering")
+        timers.advance(4_999)
+        XCTAssertEqual(stalls, 0)
+        timers.advance(1)
+        XCTAssertEqual(stalls, 1)
+        XCTAssertFalse(dog.isTiming)
+    }
+
+    func testStallWatchdogEndsTheWaitOnSoundOrAnyOtherState() {
+        for state in ["playing", "paused", "ready", "stopped", "ended", "error", "none", nil] as [String?] {
+            let timers = FakeTimers()
+            var stalls = 0
+            let dog = makeWatchdog({ 8_000 }, timers) { stalls += 1 }
+            dog.onPlaybackState("buffering")
+            timers.advance(7_000)
+            dog.onPlaybackState(state)
+            timers.advance(10_000)
+            XCTAssertEqual(stalls, 0, "after \(state ?? "nil")")
+        }
+    }
+
+    func testStallWatchdogGivesANewWaitTheWholeDelayAgain() {
+        let timers = FakeTimers()
+        var stalls = 0
+        let dog = makeWatchdog({ 8_000 }, timers) { stalls += 1 }
+        dog.onPlaybackState("buffering")
+        timers.advance(7_000)
+        dog.onPlaybackState("playing")
+        dog.onPlaybackState("buffering")
+        timers.advance(7_999)
+        XCTAssertEqual(stalls, 0)
+        timers.advance(1)
+        XCTAssertEqual(stalls, 1)
+    }
+
+    func testStallWatchdogStaysOffUntilTheAppSetsADelay() {
+        let timers = FakeTimers()
+        var stalls = 0
+        let dog = makeWatchdog({ stallStopDefaultMs }, timers) { stalls += 1 }
+        dog.onPlaybackState("buffering")
+        XCTAssertFalse(dog.isTiming)
+        timers.advance(1_000_000)
+        XCTAssertEqual(stalls, 0)
+    }
+
+    func testStallWatchdogReadsTheDelayWhenAWaitStarts() {
+        let timers = FakeTimers()
+        var delayMs = 8_000
+        var stalls = 0
+        let dog = makeWatchdog({ delayMs }, timers) { stalls += 1 }
+        dog.onPlaybackState("buffering")
+        XCTAssertTrue(dog.isTiming)
+        delayMs = 2_000
+        timers.advance(2_000)
+        XCTAssertEqual(stalls, 0)
+        timers.advance(6_000)
+        XCTAssertEqual(stalls, 1)
+    }
+
+    func testStallWatchdogUsesTheSameOptionAndErrorCodeAsAndroid() {
+        XCTAssertEqual(stallStopOptionKey, "stallStopMs")
+        XCTAssertEqual(stallStopErrorCode, "playback_stalled")
+        let setting = TimeoutSetting(optionKey: stallStopOptionKey, defaultMs: stallStopDefaultMs)
+        XCTAssertEqual(setting.milliseconds, 0)
+        XCTAssertEqual(setting.apply(["stallStopMs": NSNumber(value: 8_000)]), true)
+        XCTAssertEqual(setting.milliseconds, 8_000)
+    }
+}

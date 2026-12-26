@@ -36,6 +36,14 @@ export interface UpdateOptions {
    */
   playStartTimeoutMs?: number;
   /**
+   * iOS and Android, every backend: the longest, in milliseconds, a play may wait without sound
+   * (state `loading` or `buffering` while the player wants to play) before the player pauses and
+   * sends a `playback-error` with code `playback_stalled`. Timed natively, so it also works in the
+   * background, where JS timers stop. Off by default; once set, it can be changed but not turned
+   * back off. A new value applies to the next wait. Same bounds as `prepareTimeoutMs`.
+   */
+  stallStopMs?: number;
+  /**
    * iOS and Android: the longest, in milliseconds, the output stays warm after
    * `setOutputWarm(true)` when nobody ends it (no play, no `setOutputWarm(false)`). Defaults to
    * 10000. Same bounds and rules as `prepareTimeoutMs`.

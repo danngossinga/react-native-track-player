@@ -62,6 +62,14 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     private let standardSeekTimeout = TimeoutSetting(optionKey: "standardSeekTimeoutMs", defaultMs: standardSeekTimeoutDefaultMs)
     /// The longest the output stays warm when nobody stops it (`outputWarmUpMaxMs`).
     private let outputWarmUpMaxHold = TimeoutSetting(optionKey: "outputWarmUpMaxMs", defaultMs: outputWarmUpMaxDefaultMs)
+    /// The longest a play may wait without sound before it is stopped (`stallStopMs`, 0 = off).
+    private let stallStop = TimeoutSetting(optionKey: stallStopOptionKey, defaultMs: stallStopDefaultMs)
+    /// Stops a play that waits too long without sound (StallWatchdog), fed by `emit`.
+    private lazy var stallWatchdog = StallWatchdog(
+        stallStopMs: { [weak self] in self?.stallStop.milliseconds ?? stallStopDefaultMs },
+        schedule: StallWatchdog.mainQueueSchedule,
+        onStall: { [weak self] in self?.stopStalledPlay() }
+    )
     /// Silence on the output while a finger is on a song (time to first sound, step 5b;
     /// IOSOutputWarmUp). Its engine is built at the first press only.
     private let outputWarmUp: IOSOutputWarmUp = {
@@ -339,7 +347,34 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     }
 
     private func emit(event: EventType, body: Any? = nil) {
+        if event == EventType.PlaybackState {
+            // Every published state passes here (main thread), as on Android.
+            stallWatchdog.onPlaybackState((body as? [String: Any])?["state"] as? String)
+        }
         EventEmitter.shared.emit(event: event, body: body)
+    }
+
+    /// The stall watchdog fired: pauses the play and reports `stallStopErrorCode`, only if the
+    /// fan still wants to play (read in the same serialized backend step as the pause, so a pause
+    /// or a skip that came meanwhile is not undone). The app shows "Connectez-vous à Internet".
+    private func stopStalledPlay() {
+        guard playbackBackendFacade != nil else { return }
+        let waitedMs = stallStop.milliseconds
+        withActivePlaybackBackendSerialized({ backend -> Bool in
+            guard backend.publicPlayWhenReady else { return false }
+            backend.pause()
+            return true
+        }) { [weak self] result in
+            let stopped = (try? result.get()) ?? false
+            IOSPlaybackLog.log("stall_stop waitedMs=\(waitedMs) stopped=\(stopped)")
+            guard stopped else { return }
+            DispatchQueue.main.async {
+                self?.emit(event: EventType.PlaybackError, body: [
+                    "code": stallStopErrorCode,
+                    "message": "No sound after \(waitedMs) ms of waiting"
+                ])
+            }
+        }
     }
 
     // MARK: - AudioSessionControllerDelegate
@@ -1050,10 +1085,10 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     }
 
     /// Takes the valid timeouts (`prepareTimeoutMs`, `playStartTimeoutMs`, `standardReadyTimeoutMs`,
-    /// `standardSeekTimeoutMs`, `outputWarmUpMaxMs`) from setup or update options; any other value
-    /// is ignored.
+    /// `standardSeekTimeoutMs`, `outputWarmUpMaxMs`, `stallStopMs`) from setup or update options;
+    /// any other value is ignored.
     private func applyTimeouts(_ options: [String: Any]) {
-        for setting in [prepareTimeout, playStartTimeout, standardReadyTimeout, standardSeekTimeout, outputWarmUpMaxHold] {
+        for setting in [prepareTimeout, playStartTimeout, standardReadyTimeout, standardSeekTimeout, outputWarmUpMaxHold, stallStop] {
             switch setting.apply(options) {
             case true?: IOSPlaybackLog.log("\(setting.optionKey) set to \(setting.milliseconds)ms")
             case false?: IOSPlaybackLog.log("\(setting.optionKey) ignored, kept \(setting.milliseconds)ms")
