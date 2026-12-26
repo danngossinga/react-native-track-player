@@ -70,6 +70,10 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     )
     /// Whether the sampling loop of `stallWatchdog` runs (main queue only).
     private var stallSamplingStarted = false
+    /// Backend commands run so far (see StallWatchdog.Sample.commandGeneration).
+    private let commandGeneration = CommandGeneration()
+    /// Whether a call or another app holds the audio (last remote-duck said paused).
+    private let audioInterrupted = AudioInterruptionFlag()
     /// Silence on the output while a finger is on a song (time to first sound, step 5b;
     /// IOSOutputWarmUp). Its engine is built at the first press only.
     private let outputWarmUp: IOSOutputWarmUp = {
@@ -372,11 +376,15 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
             scheduleStallSample()
             return
         }
-        withActivePlaybackBackendRead({ Self.stallSample($0) }) { [weak self] result in
+        let generation = commandGeneration
+        let interrupted = audioInterrupted
+        withActivePlaybackBackendRead({
+            RNTrackPlayer.stallSample($0, generation: generation.value, interrupted: interrupted.value)
+        }) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
                 if case .success(let sample) = result,
-                   self.stallWatchdog.onSample(nowMs: Self.uptimeMs(), sample) {
+                   self.stallWatchdog.onSample(nowMs: RNTrackPlayer.uptimeMs(), sample) {
                     self.stopStalledPlay(sample)
                 }
                 self.scheduleStallSample()
@@ -384,12 +392,16 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         }
     }
 
-    private static func stallSample(_ backend: IOSPlaybackBackendRouting) -> StallWatchdog.Sample {
+    private static func stallSample(
+        _ backend: IOSPlaybackBackendRouting, generation: Int, interrupted: Bool
+    ) -> StallWatchdog.Sample {
         StallWatchdog.Sample(
             wantsToPlay: backend.publicPlayWhenReady,
             state: backend.playbackState.rawValue,
             index: backend.currentIndex,
-            positionMs: Int((backend.position * 1000).rounded())
+            positionMs: Int((backend.position * 1000).rounded()),
+            commandGeneration: generation,
+            interrupted: interrupted
         )
     }
 
@@ -405,11 +417,19 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         let waitedMs = stallStop.milliseconds
         // isStillStuck reads no state of the watchdog, so it may run on the backend's queue.
         let watchdog = stallWatchdog
-        withActivePlaybackBackendSerialized({ backend -> Bool in
-            guard watchdog.isStillStuck(stuck, now: Self.stallSample(backend)) else { return false }
+        let generation = commandGeneration
+        let interrupted = audioInterrupted
+        // Straight to the facade, so this step is not counted as a new command before its check.
+        playbackBackendFacade?.withCurrentBackendAsync({ current, routedCompletion in
+            let backend = current as! IOSPlaybackBackendRouting
+            let now = RNTrackPlayer.stallSample(backend, generation: generation.value, interrupted: interrupted.value)
+            guard watchdog.isStillStuck(stuck, now: now) else {
+                routedCompletion(.success(false))
+                return
+            }
             backend.pause()
-            return true
-        }) { [weak self] result in
+            routedCompletion(.success(true))
+        }) { [weak self] (result: Result<Bool, Error>) in
             let stopped = (try? result.get()) ?? false
             IOSPlaybackLog.log("stall_stop waitedMs=\(waitedMs) stopped=\(stopped) index=\(stuck.index) positionMs=\(stuck.positionMs)")
             guard stopped else { return }
@@ -425,6 +445,11 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     // MARK: - AudioSessionControllerDelegate
 
     public func handleInterruption(type: InterruptionType) {
+        // The stall watchdog does not count silence while a call or another app holds the audio.
+        switch type {
+        case .began: audioInterrupted.value = true
+        case .ended: audioInterrupted.value = false
+        }
         switch type {
         case .began:
             // Interruption began, take appropriate actions (save state, update user interface)
@@ -505,7 +530,11 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         ) throws -> Void,
         completion: @escaping (Result<Value, Error>) -> Void
     ) {
+        let generation = commandGeneration
         playbackBackendFacade!.withCurrentBackendAsync({ backend, routedCompletion in
+            // Every command makes another play for the stall watchdog (a new queue at the same
+            // index and position included).
+            generation.bump()
             try operation(backend as! IOSPlaybackBackendRouting, routedCompletion)
         }, completion: completion)
     }

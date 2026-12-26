@@ -22,6 +22,11 @@ import kotlin.math.abs
  *   ends the wait: each starts the count again.
  * - A pause in the middle ends the wait, so a play at 7.9 s of a paused wait gets its own full
  *   delay.
+ * - A sample also carries MusicService's count of backend commands run, so a new queue started
+ *   at the same index and position (round 2: album X stuck at 0 s, then album Y played) or a
+ *   pause then play between two samples is another play with its own full delay.
+ * - While a call or another app holds the audio (remote-duck with paused), silence is expected
+ *   and is not a stall (round 2: the iOS crossfade player keeps "playing" during a call).
  * - Before stopping, the caller checks [isStillStuck] inside the same backend step as the pause,
  *   so a skip, a seek or a start that came after the last sample is never paused.
  * - Off until the app sets `stallStopMs` ([DEFAULT_STALL_STOP_MS] = 0). The delay is read at
@@ -37,7 +42,12 @@ internal class StallWatchdog(private val stallStopMs: () -> Long) {
         /** model.State value of the player's own state. */
         val state: String,
         val index: Int,
-        val positionMs: Long
+        val positionMs: Long,
+        /** MusicService's count of backend commands run: any command (a new queue, a play, a
+         *  skip...) makes it another play, even at the same index and position. */
+        val commandGeneration: Long,
+        /** A call or another app holds the audio (remote-duck paused): silence is expected. */
+        val interrupted: Boolean
     )
 
     private var stuckSince: Long? = null
@@ -79,10 +89,12 @@ internal class StallWatchdog(private val stallStopMs: () -> Long) {
         stuckAt = null
     }
 
-    private fun waits(sample: Sample) = sample.wantsToPlay && sample.state in ACTIVE_STATES
+    private fun waits(sample: Sample) =
+        sample.wantsToPlay && !sample.interrupted && sample.state in ACTIVE_STATES
 
     private fun moved(from: Sample, to: Sample) =
-        from.index != to.index || abs(to.positionMs - from.positionMs) >= MOVE_TOLERANCE_MS
+        from.commandGeneration != to.commandGeneration || from.index != to.index ||
+            abs(to.positionMs - from.positionMs) >= MOVE_TOLERANCE_MS
 
     companion object {
         /** States in which a fan who wants to play should hear sound (model.State values). */

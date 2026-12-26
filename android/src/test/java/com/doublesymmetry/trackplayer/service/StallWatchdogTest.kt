@@ -16,8 +16,10 @@ class StallWatchdogTest {
         wantsToPlay: Boolean = true,
         state: String = "buffering",
         index: Int = 0,
-        positionMs: Long = 30_000
-    ) = StallWatchdog.Sample(wantsToPlay, state, index, positionMs)
+        positionMs: Long = 30_000,
+        commandGeneration: Long = 1,
+        interrupted: Boolean = false
+    ) = StallWatchdog.Sample(wantsToPlay, state, index, positionMs, commandGeneration, interrupted)
 
     /** Samples every second from [fromMs] to [toMs] included, and counts the stops asked. */
     private fun StallWatchdog.run(fromMs: Long, toMs: Long, at: (Long) -> StallWatchdog.Sample): Int {
@@ -68,7 +70,27 @@ class StallWatchdogTest {
         assertEquals(0, dog.run(0, 7_000) { sample() })
         assertFalse(dog.onSample(7_500, sample(index = 1, positionMs = 0)))
         assertEquals(0, dog.run(8_500, 15_000) { sample(index = 1, positionMs = 0) })
-        assertFalse(dog.onSample(15_200, sample(index = 1, positionMs = 90_000)))
+        // A seek: past where the first wait would have ended, still no stop.
+        assertFalse(dog.onSample(15_500, sample(index = 1, positionMs = 90_000)))
+        assertFalse(dog.onSample(16_000, sample(index = 1, positionMs = 90_000)))
+    }
+
+    @Test
+    fun aNewQueueAtTheSameIndexAndPositionIsAnotherPlay() {
+        // Album X stuck at 0 s, then album Y played at 7 s: Y gets its own whole delay.
+        val dog = StallWatchdog { 8_000 }
+        assertEquals(0, dog.run(0, 7_000) { sample(index = 0, positionMs = 0) })
+        assertEquals(0, dog.run(7_000, 14_000) { sample(index = 0, positionMs = 0, commandGeneration = 2) })
+        assertTrue(dog.onSample(15_000, sample(index = 0, positionMs = 0, commandGeneration = 2)))
+        assertFalse(dog.isStillStuck(sample(commandGeneration = 2), sample(commandGeneration = 3)))
+    }
+
+    @Test
+    fun aCallIsNotAStall() {
+        val dog = StallWatchdog { 8_000 }
+        assertEquals(0, dog.run(0, 60_000) { sample(state = "playing", interrupted = true) })
+        assertFalse(dog.isTiming)
+        assertFalse(dog.isStillStuck(sample(), sample(interrupted = true)))
     }
 
     @Test

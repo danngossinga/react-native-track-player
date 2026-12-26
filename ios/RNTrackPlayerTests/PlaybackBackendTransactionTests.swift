@@ -2138,9 +2138,13 @@ private final class FakeQueuedAudioPlayer: FakeAudioPlayer {
 // The stall watchdog (`stallStopMs`): the same cases and answers as Android's StallWatchdogTest.
 extension PlaybackBackendTransactionTests {
     private func stallSample(
-        wantsToPlay: Bool = true, state: String = "buffering", index: Int = 0, positionMs: Int = 30_000
+        wantsToPlay: Bool = true, state: String = "buffering", index: Int = 0, positionMs: Int = 30_000,
+        commandGeneration: Int = 1, interrupted: Bool = false
     ) -> StallWatchdog.Sample {
-        StallWatchdog.Sample(wantsToPlay: wantsToPlay, state: state, index: index, positionMs: positionMs)
+        StallWatchdog.Sample(
+            wantsToPlay: wantsToPlay, state: state, index: index, positionMs: positionMs,
+            commandGeneration: commandGeneration, interrupted: interrupted
+        )
     }
 
     /// Samples every second from `fromMs` to `toMs` included, and counts the stops asked.
@@ -2183,7 +2187,25 @@ extension PlaybackBackendTransactionTests {
         XCTAssertEqual(run(dog, 0, 7_000) { _ in self.stallSample() }, 0)
         XCTAssertFalse(dog.onSample(nowMs: 7_500, stallSample(index: 1, positionMs: 0)))
         XCTAssertEqual(run(dog, 8_500, 15_000) { _ in self.stallSample(index: 1, positionMs: 0) }, 0)
-        XCTAssertFalse(dog.onSample(nowMs: 15_200, stallSample(index: 1, positionMs: 90_000)))
+        // A seek: past where the first wait would have ended, still no stop.
+        XCTAssertFalse(dog.onSample(nowMs: 15_500, stallSample(index: 1, positionMs: 90_000)))
+        XCTAssertFalse(dog.onSample(nowMs: 16_000, stallSample(index: 1, positionMs: 90_000)))
+    }
+
+    func testStallWatchdogCountsANewQueueAtTheSameIndexAndPositionAsAnotherPlay() {
+        // Album X stuck at 0 s, then album Y played at 7 s: Y gets its own whole delay.
+        let dog = StallWatchdog { 8_000 }
+        XCTAssertEqual(run(dog, 0, 7_000) { _ in self.stallSample(index: 0, positionMs: 0) }, 0)
+        XCTAssertEqual(run(dog, 7_000, 14_000) { _ in self.stallSample(index: 0, positionMs: 0, commandGeneration: 2) }, 0)
+        XCTAssertTrue(dog.onSample(nowMs: 15_000, stallSample(index: 0, positionMs: 0, commandGeneration: 2)))
+        XCTAssertFalse(dog.isStillStuck(stallSample(commandGeneration: 2), now: stallSample(commandGeneration: 3)))
+    }
+
+    func testStallWatchdogDoesNotCountACall() {
+        let dog = StallWatchdog { 8_000 }
+        XCTAssertEqual(run(dog, 0, 60_000) { _ in self.stallSample(state: "playing", interrupted: true) }, 0)
+        XCTAssertFalse(dog.isTiming)
+        XCTAssertFalse(dog.isStillStuck(stallSample(), now: stallSample(interrupted: true)))
     }
 
     func testStallWatchdogIgnoresAFinishedOrFailedQueue() {

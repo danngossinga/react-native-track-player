@@ -101,6 +101,10 @@ class MusicService : HeadlessJsTaskService() {
     private val stallWatchdog = StallWatchdog { stallStop.milliseconds }
     /** The sampling loop of [stallWatchdog], on the main looper; runs only once the app set a delay. */
     private var stallSampling: Job? = null
+    /** Backend commands run so far (see StallWatchdog.Sample.commandGeneration). Main thread. */
+    private var commandGeneration = 0L
+    /** Whether a call or another app holds the audio (last remote-duck said paused). Main thread. */
+    private var audioInterrupted = false
     /** The output warm-up's own thread (OutputWarmUp): its track starts and stops there. */
     private val outputWarmUpThread: HandlerThread by lazy {
         HandlerThread("rntp-output-warm-up").apply { start() }
@@ -154,6 +158,9 @@ class MusicService : HeadlessJsTaskService() {
         operation: suspend (AndroidPlaybackBackendRouting) -> T
     ): T {
         return playbackBackendFacade!!.withCurrentBackend { backend ->
+            // Every command makes another play for the stall watchdog (a new queue at the same
+            // index and position included).
+            commandGeneration++
             operation(backend as AndroidPlaybackBackendRouting)
         }
     }
@@ -1058,7 +1065,7 @@ class MusicService : HeadlessJsTaskService() {
     }
 
     /**
-     * Samples the player for [stallWatchdog] until the service is destroyed (its scope). A
+     * Samples the player for [stallWatchdog] until the service is destroyed (onDestroy). A
      * sample is a plain read of the active backend (no snapshot, which rewrites the queue store).
      */
     @MainThread
@@ -1087,7 +1094,9 @@ class MusicService : HeadlessJsTaskService() {
         wantsToPlay = backend.playWhenReady,
         state = backend.playbackState.asLibState.state,
         index = backend.currentIndex,
-        positionMs = backend.positionMs
+        positionMs = backend.positionMs,
+        commandGeneration = commandGeneration,
+        interrupted = audioInterrupted
     )
 
     /**
@@ -1098,8 +1107,10 @@ class MusicService : HeadlessJsTaskService() {
      */
     @MainThread
     private suspend fun stopStalledPlay(stuck: StallWatchdog.Sample) {
-        val stopped = withActivePlaybackBackend { backend ->
-            if (!stallWatchdog.isStillStuck(stuck, stallSample(backend))) return@withActivePlaybackBackend false
+        // Straight to the facade, so this step is not counted as a new command before its check.
+        val stopped = playbackBackendFacade!!.withCurrentBackend { current ->
+            val backend = current as AndroidPlaybackBackendRouting
+            if (!stallWatchdog.isStillStuck(stuck, stallSample(backend))) return@withCurrentBackend false
             backend.pause()
             if (backend.type == PlaybackBackendType.PING_PONG) {
                 refreshOrchestratedMediaSurface(reason = "stall-stop")
@@ -1712,6 +1723,9 @@ class MusicService : HeadlessJsTaskService() {
     private fun emit(event: String, data: Bundle? = null) {
         // Output warm-up (step 5b): it ends once the player itself plays, whose output now runs.
         // Every state publication passes here.
+        if (event == MusicEvents.BUTTON_DUCK) {
+            audioInterrupted = data?.getBoolean(IS_PAUSED_KEY) ?: false
+        }
         if (event == MusicEvents.PLAYBACK_STATE && data?.getString(STATE_KEY) == com.doublesymmetry.trackplayer.model.State.Playing.state &&
             outputWarmUpLazy.isInitialized() && !outputWarmUpClosed
         ) {
@@ -1781,6 +1795,7 @@ class MusicService : HeadlessJsTaskService() {
         playbackOrchestrator = null
 
         progressUpdateJob?.cancel()
+        stallSampling?.cancel()
         orchestratedMediaSurface?.release()
         orchestratedMediaSurface = null
     }
