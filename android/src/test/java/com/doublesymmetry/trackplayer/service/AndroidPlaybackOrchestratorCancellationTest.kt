@@ -395,6 +395,110 @@ class AndroidPlaybackOrchestratorCancellationTest {
     }
 
     @Test
+    fun songsAppendedDuringACrossfadePrepareLeaveThePlayingSongAlone() = runTest {
+        // Djeeloo phone proof 2026-12-27: songs appended right after a fade, while the JS library
+        // prepared the next fade, stopped the playing song and loaded it again (about 120 ms of
+        // silence). As on iOS, only the standby preparation is dropped.
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            delegate,
+            engineA,
+            engineB
+        )
+        try {
+            val items = testItems(2)
+            orchestrator.setQueue(items)
+            orchestrator.play()
+            runCurrent()
+            val preparesBefore = engineA.prepareCalls
+            // Right after a fade the standby engine holds nothing: the preparation loads the next
+            // song (otherwise it returns at once, the automatic preload having loaded it).
+            engineB.reset()
+
+            val blockedPrepare = PrepareBlock(swallowCancellationUntilReleased = false)
+            engineB.blockNextPrepare = blockedPrepare
+            supervisorScope {
+                val preparation = async(start = CoroutineStart.UNDISPATCHED) {
+                    orchestrator.crossFadePrepare()
+                }
+                blockedPrepare.entered.await()
+
+                // The add keeps the same item objects (PingPongPlaybackBackend.add).
+                orchestrator.setQueue(items + testItems(1))
+                runCurrent()
+
+                assertEquals(0, orchestrator.currentIndex)
+                assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, orchestrator.state)
+                assertTrue(orchestrator.snapshot().playWhenReady)
+                assertTrue(engineA.isReady)
+                assertEquals(preparesBefore, engineA.prepareCalls)
+                assertFalse(delegate.playbackStates.contains(AudioPlayerState.STOPPED))
+                val error = runCatching { preparation.await() }.exceptionOrNull()
+                assertTrue(error is RejectionException)
+                assertEquals(
+                    listOf(CrossfadeEvent("cancelled", 0, 1, "queue")),
+                    delegate.crossfadeEvents.filter { it.state == "cancelled" || it.state == "prepared" }
+                )
+            }
+        } finally {
+            orchestrator.release()
+        }
+    }
+
+    @Test
+    fun songsAppendedWhileAPrepareWaitsForTheCancelledPreloadGiveTheStateBack() =
+        appendWhilePrepareWaitsForPreload(swallowCancellation = false)
+
+    @Test
+    fun songsAppendedWhileAPrepareWaitsForASlowCancelledPreloadGiveTheStateBack() =
+        appendWhilePrepareWaitsForPreload(swallowCancellation = true)
+
+    // Review round 1: the add lands while crossFadePrepare still waits for the automatic preload
+    // it cancelled (state PRELOADING_NEXT). The playing song goes on, and the state must not stay
+    // PRELOADING_NEXT, where the end of the song is never noticed.
+    private fun appendWhilePrepareWaitsForPreload(swallowCancellation: Boolean) = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            delegate,
+            engineA,
+            engineB
+        )
+        val blockedPreload = PrepareBlock(swallowCancellationUntilReleased = swallowCancellation)
+        try {
+            val items = testItems(2)
+            engineB.blockNextPrepare = blockedPreload
+            orchestrator.setQueue(items)
+            orchestrator.play()
+            runCurrent()
+            assertEquals(AndroidPlaybackOrchestratorState.PRELOADING_NEXT, orchestrator.state)
+            supervisorScope {
+                val preparation = async(start = CoroutineStart.UNDISPATCHED) {
+                    orchestrator.crossFadePrepare()
+                }
+                orchestrator.setQueue(items + testItems(1))
+                runCurrent()
+                blockedPreload.release.complete(Unit)
+                runCurrent()
+                runCatching { preparation.await() }
+                testScheduler.advanceTimeBy(30_000)
+                runCurrent()
+                assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, orchestrator.state)
+                assertTrue(orchestrator.snapshot().playWhenReady)
+                assertFalse(delegate.playbackStates.contains(AudioPlayerState.STOPPED))
+            }
+        } finally {
+            blockedPreload.release.complete(Unit)
+            orchestrator.release()
+        }
+    }
+
+    @Test
     fun refusedCrossfadePrepareLeavesALoadingSkipToFinish() = runTest {
         // A skip from the lock screen, a headset or the notification is still loading the next song
         // when the JS library, seeing the track change, asks to prepare the following crossfade.
