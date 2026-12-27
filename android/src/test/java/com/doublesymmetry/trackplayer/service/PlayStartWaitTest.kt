@@ -664,10 +664,14 @@ class PlayStartWaitTest {
         runCurrent()
         // The failed outgoing song is not loaded again: that could only delay or stop the fade.
         rig.a.error = "no network"
+        val loadsOnA = rig.a.prepares
         rig.orchestrator.crossFadePrepare()
         val fade = async { rig.orchestrator.crossFade(1_000.0, 20.0, 1.0, 0.0) }
         advanceTimeBy(3_000L)
         assertEquals("ok", this@runTest.code(fade))
+        // Counted, not only read from the error left set: a real engine's load clears its error
+        // (Greptile on PR 29, after play started reloading a failed song).
+        assertEquals(loadsOnA, rig.a.prepares)
         assertEquals(1, rig.orchestrator.currentIndex)
         assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
         assertTrue(rig.b.isPlaying)

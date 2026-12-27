@@ -1242,8 +1242,10 @@ final class StallWatchdog {
         var interrupted: Bool
     }
 
-    /// States in which a fan who wants to play should hear sound (`State` raw values).
-    static let activeStates: Set<String> = ["loading", "buffering", "ready", "playing"]
+    /// States in which a fan who wants to play should hear sound (`State` raw values). "error"
+    /// is one: a play that failed while the fan still wants it is silence with no message (servers
+    /// that stop answering; Djeeloo device check 2, 2026-12-27). Same set as Android's.
+    static let activeStates: Set<String> = ["loading", "buffering", "ready", "playing", "error"]
     /// Less than this between two samples is not sound (rounding of a still player). Small, so
     /// slow playback still counts: at rate 0.1 a 250 ms sample moves 25 ms (Codex on PR 28).
     static let moveToleranceMs = 10

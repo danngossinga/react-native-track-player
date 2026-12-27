@@ -453,7 +453,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
         // As on iOS, a play while already playing waits for nothing: a song that buffers halfway
         // must not be paused by it.
         val startsPlayback = state !in PLAY_ALREADY_UNDER_WAY
-        ensureActivePrepared(currentIndex, positionMs, ticket)
+        ensureActivePrepared(currentIndex, positionMs, ticket, reloadIfFailed = true)
         ticket.ensureActive()
         activeEngine.setVolume(volume)
         activeEngine.play(rate)
@@ -502,8 +502,9 @@ internal class AndroidPlaybackOrchestrator private constructor(
     /**
      * Pauses the loaded track whose start was cancelled by a backend switch, a queue change or the
      * loss of audio focus, as iOS's stabilizeCancelledOperation. The engine keeps the track and
-     * its position, so the next play resumes there (iOS reads it from its checkpoint). That does not
-     * hold once the player failed: ExoPlayer is then dead on that track, which no play loads again.
+     * its position, so the next play resumes there (iOS reads it from its checkpoint). Once the
+     * player failed, ExoPlayer is dead on that track: the next play loads it again
+     * (ensureActivePrepared).
      */
     private fun pauseCancelledStart() {
         playWhenReady = false
@@ -1123,14 +1124,23 @@ internal class AndroidPlaybackOrchestrator private constructor(
         return true
     }
 
+    /**
+     * Loads [index] on the active engine unless it already holds it. With [reloadIfFailed] (the
+     * fan's play only), a failed ExoPlayer, dead on its track, is loaded again where it stopped, as
+     * iOS reloads a failed item: after a stall stop, the fan's play resumes (Djeeloo check 2). A
+     * fade or a seek never reloads it: a fade leaves the failed song for the next one, and iOS's
+     * seek does not reload either.
+     */
     private suspend fun ensureActivePrepared(
         index: Int,
         positionMs: Long,
-        ticket: PlaybackOperationTicket? = null
+        ticket: PlaybackOperationTicket? = null,
+        reloadIfFailed: Boolean = false
     ) {
         ticket?.ensureActive()
         val item = queue[index]
-        if (activeEngine.isPreparedFor(item)) return
+        val failed = reloadIfFailed && activeEngine.playerErrorMessage != null
+        if (activeEngine.isPreparedFor(item) && !failed) return
         setState(AndroidPlaybackOrchestratorState.LOADING)
         activeEngine.prepare(item, positionMs, timeoutMs = prepareTimeoutMs(), ticket = ticket)
         ticket?.ensureActive()

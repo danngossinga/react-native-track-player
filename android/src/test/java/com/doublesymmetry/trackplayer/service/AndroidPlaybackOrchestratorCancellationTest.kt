@@ -136,6 +136,38 @@ class AndroidPlaybackOrchestratorCancellationTest {
         }
     }
 
+    // Djeeloo device check 2 (2026-12-27), review round 1: after the stall watchdog pauses a play
+    // whose engine failed (servers unreachable), the fan's next play must load the track again
+    // where it stopped; reusing the dead ExoPlayer rejected crossfade_engine_error forever.
+    @Test
+    fun playAfterTheActiveEngineFailedLoadsTheTrackAgainWhereItStopped() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            RecordingOrchestratorDelegate(),
+            engineA,
+            engineB
+        )
+        try {
+            orchestrator.setQueue(testItems(2))
+            orchestrator.play()
+            orchestrator.seekTo(12_000L)
+            val prepares = engineA.prepareCalls
+            engineA.playerErrorMessage = "Source error"
+            orchestrator.pause()
+
+            orchestrator.play()
+
+            assertEquals(prepares + 1, engineA.prepareCalls)
+            assertNull(engineA.playerErrorMessage)
+            assertEquals(12_000L, engineA.positionMs)
+            assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, orchestrator.snapshot().orchestratorState)
+        } finally {
+            orchestrator.release()
+        }
+    }
+
     @Test
     fun replacingQueueWithoutStableCurrentIdentityStopsAndClearsActiveTrack() = runTest {
         val engineA = FakeCrossfadeEngine("engineA")
@@ -808,7 +840,8 @@ class AndroidPlaybackOrchestratorCancellationTest {
             get() = if (ready) Player.STATE_READY else Player.STATE_IDLE
         override val currentVolume: Float
             get() = volume
-        override val playerErrorMessage: String? = null
+        /** A test sets it to act as an ExoPlayer that failed; a new prepare clears it. */
+        override var playerErrorMessage: String? = null
 
         override fun isPreparedFor(item: TrackAudioItem): Boolean = preparedItem === item
 
@@ -845,6 +878,7 @@ class AndroidPlaybackOrchestratorCancellationTest {
             preparedItem = item
             position = positionMs
             ready = true
+            playerErrorMessage = null
         }
 
         override val isPlaying: Boolean get() = ready
