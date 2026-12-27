@@ -143,6 +143,14 @@ internal class AndroidPlaybackOrchestrator private constructor(
     /** The ticket of the active engine's play start being waited for ([awaitPlaybackStart]), if any. */
     private var playStart: PlaybackOperationTicket? = null
 
+    /**
+     * The ticket of a [crossFadePrepare] loading the next song on the standby engine, if any. A
+     * queue change that interrupts only this leaves the playing song alone, as on iOS (where
+     * cancelling a prepare resets the standby player only): Djeeloo phone proof 2026-12-27, songs
+     * appended right after a fade stopped and reloaded the playing one (about 120 ms of silence).
+     */
+    private var standbyPrepare: PlaybackOperationTicket? = null
+
     /** The ticket of the crossfade whose incoming song's start is being waited for, if any. */
     private var incomingStart: PlaybackOperationTicket? = null
 
@@ -344,6 +352,8 @@ internal class AndroidPlaybackOrchestrator private constructor(
         val interrupted = invalidated != null
         val startInterrupted = interrupted && invalidated === playStart
         if (startInterrupted) playStart = null
+        // Only the next song's preparation was interrupted: the playing song keeps playing.
+        val standbyOnlyInterrupted = interrupted && invalidated === standbyPrepare
         if (interrupted || wasCrossfading || preparedCrossfadeToIndex != null) {
             cancelCrossfade("queue", promoteIncoming = true)
         }
@@ -378,6 +388,9 @@ internal class AndroidPlaybackOrchestrator private constructor(
         }
         if (startInterrupted && !wasCrossfading) {
             pauseCancelledStart()
+        } else if (standbyOnlyInterrupted && !wasCrossfading) {
+            standbyEngine.reset()
+            notifySnapshotChanged()
         } else if (interrupted && !wasCrossfading) {
             playWhenReady = false
             activeEngine.reset()
@@ -680,6 +693,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
         }
         withPlaybackOperation { ticket ->
         val requestedSeekToMs = (max(0.0, seekTo) * 1000).toLong()
+        standbyPrepare = ticket
         try {
             preloadJob?.cancelAndJoin()
             ticket.ensureActive()
@@ -692,6 +706,8 @@ internal class AndroidPlaybackOrchestrator private constructor(
             // 'superseded' when a newer command started (as on iOS), 'pause', 'queue'... otherwise.
             emitCrossfade("cancelled", fromIndex, toIndex, errorCode = error.reason)
             throw error
+        } finally {
+            if (standbyPrepare === ticket) standbyPrepare = null
         }
         preparedCrossfadeFromIndex = fromIndex
         preparedCrossfadeToIndex = toIndex
