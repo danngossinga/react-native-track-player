@@ -414,6 +414,9 @@ class AndroidPlaybackOrchestratorCancellationTest {
             orchestrator.play()
             runCurrent()
             val preparesBefore = engineA.prepareCalls
+            // Right after a fade the standby engine holds nothing: the preparation loads the next
+            // song (otherwise it returns at once, the automatic preload having loaded it).
+            engineB.reset()
 
             val blockedPrepare = PrepareBlock(swallowCancellationUntilReleased = false)
             engineB.blockNextPrepare = blockedPrepare
@@ -441,6 +444,56 @@ class AndroidPlaybackOrchestratorCancellationTest {
                 )
             }
         } finally {
+            orchestrator.release()
+        }
+    }
+
+    @Test
+    fun songsAppendedWhileAPrepareWaitsForTheCancelledPreloadGiveTheStateBack() =
+        appendWhilePrepareWaitsForPreload(swallowCancellation = false)
+
+    @Test
+    fun songsAppendedWhileAPrepareWaitsForASlowCancelledPreloadGiveTheStateBack() =
+        appendWhilePrepareWaitsForPreload(swallowCancellation = true)
+
+    // Review round 1: the add lands while crossFadePrepare still waits for the automatic preload
+    // it cancelled (state PRELOADING_NEXT). The playing song goes on, and the state must not stay
+    // PRELOADING_NEXT, where the end of the song is never noticed.
+    private fun appendWhilePrepareWaitsForPreload(swallowCancellation: Boolean) = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            delegate,
+            engineA,
+            engineB
+        )
+        val blockedPreload = PrepareBlock(swallowCancellationUntilReleased = swallowCancellation)
+        try {
+            val items = testItems(2)
+            engineB.blockNextPrepare = blockedPreload
+            orchestrator.setQueue(items)
+            orchestrator.play()
+            runCurrent()
+            assertEquals(AndroidPlaybackOrchestratorState.PRELOADING_NEXT, orchestrator.state)
+            supervisorScope {
+                val preparation = async(start = CoroutineStart.UNDISPATCHED) {
+                    orchestrator.crossFadePrepare()
+                }
+                orchestrator.setQueue(items + testItems(1))
+                runCurrent()
+                blockedPreload.release.complete(Unit)
+                runCurrent()
+                runCatching { preparation.await() }
+                testScheduler.advanceTimeBy(30_000)
+                runCurrent()
+                assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, orchestrator.state)
+                assertTrue(orchestrator.snapshot().playWhenReady)
+                assertFalse(delegate.playbackStates.contains(AudioPlayerState.STOPPED))
+            }
+        } finally {
+            blockedPreload.release.complete(Unit)
             orchestrator.release()
         }
     }

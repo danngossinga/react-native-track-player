@@ -389,8 +389,18 @@ internal class AndroidPlaybackOrchestrator private constructor(
         if (startInterrupted && !wasCrossfading) {
             pauseCancelledStart()
         } else if (standbyOnlyInterrupted && !wasCrossfading) {
+            // As on iOS: only the standby engine loses the song it was loading, and a preload the
+            // preparation cancelled gives its state back (review round 1). Unlike iOS, an unchanged
+            // queue still drops the preparation; the JS library prepares the fade again.
             standbyEngine.reset()
-            notifySnapshotChanged()
+            if (queueChanged && state == AndroidPlaybackOrchestratorState.PRELOADING_NEXT) {
+                setState(
+                    if (playWhenReady) AndroidPlaybackOrchestratorState.PLAYING_SINGLE
+                    else AndroidPlaybackOrchestratorState.PAUSED
+                )
+            } else {
+                notifySnapshotChanged()
+            }
         } else if (interrupted && !wasCrossfading) {
             playWhenReady = false
             activeEngine.reset()
