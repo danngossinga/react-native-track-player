@@ -502,8 +502,9 @@ internal class AndroidPlaybackOrchestrator private constructor(
     /**
      * Pauses the loaded track whose start was cancelled by a backend switch, a queue change or the
      * loss of audio focus, as iOS's stabilizeCancelledOperation. The engine keeps the track and
-     * its position, so the next play resumes there (iOS reads it from its checkpoint). That does not
-     * hold once the player failed: ExoPlayer is then dead on that track, which no play loads again.
+     * its position, so the next play resumes there (iOS reads it from its checkpoint). Once the
+     * player failed, ExoPlayer is dead on that track: the next play loads it again
+     * (ensureActivePrepared).
      */
     private fun pauseCancelledStart() {
         playWhenReady = false
@@ -1130,7 +1131,9 @@ internal class AndroidPlaybackOrchestrator private constructor(
     ) {
         ticket?.ensureActive()
         val item = queue[index]
-        if (activeEngine.isPreparedFor(item)) return
+        // A failed ExoPlayer stays dead on its track: load it again where it stopped, as iOS
+        // reloads a failed item (after a stall stop, the fan's play resumes; Djeeloo check 2).
+        if (activeEngine.isPreparedFor(item) && activeEngine.playerErrorMessage == null) return
         setState(AndroidPlaybackOrchestratorState.LOADING)
         activeEngine.prepare(item, positionMs, timeoutMs = prepareTimeoutMs(), ticket = ticket)
         ticket?.ensureActive()
