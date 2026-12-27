@@ -105,11 +105,22 @@ class StallWatchdogTest {
     }
 
     @Test
-    fun aFinishedOrFailedQueueIsNotAStall() {
-        for (state in listOf("ended", "stopped", "none", "error", "paused")) {
+    fun aFinishedQueueIsNotAStall() {
+        for (state in listOf("ended", "stopped", "none", "paused")) {
             val dog = StallWatchdog { 8_000 }
             assertEquals(state, 0, dog.run(0, 30_000) { sample(state = state) })
         }
+    }
+
+    @Test
+    fun aPlayThatFailedWhileTheFanWantsToPlayIsStopped() {
+        // Djeeloo device check 2 (2026-12-27): servers unreachable while the phone has a network.
+        // The crossfade engine failed (source timeout), the player went to "error" and the fan
+        // heard silence with no message: "error" with the fan wanting to play is a stall too.
+        val dog = StallWatchdog { 8_000 }
+        assertEquals(1, dog.run(0, 8_000) { sample(state = "error") })
+        // A failed play the fan no longer wants (paused) is not.
+        assertEquals(0, StallWatchdog { 8_000 }.run(0, 30_000) { sample(wantsToPlay = false, state = "error") })
     }
 
     @Test

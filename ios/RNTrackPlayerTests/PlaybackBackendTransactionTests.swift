@@ -2216,11 +2216,18 @@ extension PlaybackBackendTransactionTests {
         XCTAssertFalse(dog.isStillStuck(stallSample(), now: stallSample(interrupted: true)))
     }
 
-    func testStallWatchdogIgnoresAFinishedOrFailedQueue() {
-        for state in ["ended", "stopped", "none", "error", "paused"] {
+    func testStallWatchdogIgnoresAFinishedQueue() {
+        for state in ["ended", "stopped", "none", "paused"] {
             let dog = StallWatchdog { 8_000 }
             XCTAssertEqual(run(dog, 0, 30_000) { _ in self.stallSample(state: state) }, 0, state)
         }
+    }
+
+    // Djeeloo device check 2 (2026-12-27): servers unreachable while the phone has a network.
+    // A play that failed while the fan wants to play is silence with no message: a stall too.
+    func testStallWatchdogStopsAPlayThatFailedWhileTheFanWantsToPlay() {
+        XCTAssertEqual(run(StallWatchdog { 8_000 }, 0, 8_000) { _ in self.stallSample(state: "error") }, 1)
+        XCTAssertEqual(run(StallWatchdog { 8_000 }, 0, 30_000) { _ in self.stallSample(wantsToPlay: false, state: "error") }, 0)
     }
 
     func testStallWatchdogStaysOffUntilTheAppSetsADelayAndTakesANewOneAtOnce() {

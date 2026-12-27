@@ -97,8 +97,15 @@ internal class StallWatchdog(private val stallStopMs: () -> Long) {
             abs(to.positionMs - from.positionMs) >= MOVE_TOLERANCE_MS
 
     companion object {
-        /** States in which a fan who wants to play should hear sound (model.State values). */
-        val ACTIVE_STATES = setOf("loading", "buffering", "ready", "playing")
+        /**
+         * States in which a fan who wants to play should hear sound (model.State values).
+         * "error" is one of them: a play that failed while the fan still wants it is silence with
+         * no message. The crossfade engines report a source failure (servers that stop answering)
+         * only as "error" with no playback-error event, so without it the fan heard nothing and
+         * saw nothing (Djeeloo device check 2, 2026-12-27). After the delay the play is paused and
+         * reported like any stall.
+         */
+        val ACTIVE_STATES = setOf("loading", "buffering", "ready", "playing", "error")
         /**
          * Less than this between two samples is not sound (rounding of a still player). Small, so
          * slow playback still counts: at rate 0.1 a 250 ms sample moves 25 ms (Codex on PR 28).
