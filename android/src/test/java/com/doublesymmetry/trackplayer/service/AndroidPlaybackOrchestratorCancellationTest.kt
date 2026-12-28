@@ -1068,6 +1068,79 @@ class AndroidPlaybackOrchestratorCancellationTest {
         }
     }
 
+    // Djeeloo (2026-12-28, emulator): the ramp counted its ticks, each a little longer than asked,
+    // so an 8 s ramp took longer than 8 s and the outgoing song ended before it, its volume
+    // falling from 0.14 to 0 at once. Here every tick comes late by its own length (the clock
+    // runs twice as fast as the counted time): the ramp follows the clock and ends in about half
+    // the counted time instead of the full second.
+    @Test
+    fun aRampWhoseTicksRunLateFollowsTheClock() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            delegate,
+            engineA,
+            engineB
+        )
+        try {
+            orchestrator.setQueue(testItems(2))
+            orchestrator.play()
+            runCurrent()
+            orchestrator.monotonicClockMs = { testScheduler.currentTime * 2 }
+
+            supervisorScope {
+                val startedAt = testScheduler.currentTime
+                orchestrator.crossFade(fadeDuration = 1_000.0, waitUntil = 0.0)
+                assertEquals(1, delegate.crossfadeEvents.count { it.state == "completed" })
+                // Counted ticks alone took the full 1 000 ms.
+                assertTrue(testScheduler.currentTime - startedAt <= 600)
+            }
+        } finally {
+            orchestrator.release()
+        }
+    }
+
+    // Greptile (PR 35): the ramp ended on its loop condition, so the tick that reached the
+    // duration ran no guard. One tick late by 15 ms shifts the checks to 35, 55 ... 1 995 ms; the
+    // next one reaches the 2 010 ms duration. The incoming song never moves (the fake's position
+    // stays at 0), so that last tick, past the 2 000 ms stall grace, must fall back to it as
+    // stalled, as iOS does, instead of reporting the fade completed.
+    @Test
+    fun theTickThatReachesTheEndStillChecksForAStalledIncomingSong() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            delegate,
+            engineA,
+            engineB
+        )
+        try {
+            orchestrator.setQueue(testItems(2))
+            orchestrator.play()
+            runCurrent()
+            var clockReads = 0
+            orchestrator.monotonicClockMs = {
+                clockReads += 1
+                testScheduler.currentTime + if (clockReads > 1) 15L else 0L
+            }
+
+            supervisorScope {
+                runCatching { orchestrator.crossFade(fadeDuration = 2_010.0, waitUntil = 0.0) }
+                assertEquals(
+                    listOf("incoming_stalled"),
+                    delegate.crossfadeEvents.mapNotNull { it.errorCode }
+                )
+                assertTrue(delegate.crossfadeEvents.none { it.state == "completed" })
+            }
+        } finally {
+            orchestrator.release()
+        }
+    }
+
     private data class CrossfadeEvent(
         val state: String,
         val fromIndex: Int,
