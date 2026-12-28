@@ -447,8 +447,12 @@ class MusicModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaM
     }
     }
 
+    // Returns Unit like every other promise method (9694e71b, "return unit from android turbo
+    // promise methods"): this one was missed, and its `= scope.launch` returned a Job, which the
+    // TurboModule bridge refuses, so every call failed in JS with no code (Djeeloo phone proof,
+    // 2026-12-28: renaming a song failed on Android only). MusicModuleReactMethodsTest keeps it so.
     @ReactMethod
-    fun updateMetadataForTrack(index: Double, map: ReadableMap?, callback: Promise) =
+    fun updateMetadataForTrack(index: Double, map: ReadableMap?, callback: Promise) {
         scope.launch {
             if (verifyServiceBoundOrReject(callback)) return@launch
 
@@ -465,6 +469,7 @@ class MusicModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaM
                 callback.resolve(null)
             }
         }
+    }
 
     @ReactMethod
     fun updateNowPlayingMetadata(map: ReadableMap?, callback: Promise) {
