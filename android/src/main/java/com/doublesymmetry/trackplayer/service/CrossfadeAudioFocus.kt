@@ -80,6 +80,9 @@ internal class CrossfadeAudioFocus(
     }
 
     private fun request() {
+        // Asked again during a short loss: give the first request back, or a refused second one
+        // would leave the system thinking we still hold the first.
+        if (held) { held = false; port.abandon() }
         val mine = ++generation
         lostForAWhile = false
         if (port.request { change -> if (mine == generation) onChange(change) }) {

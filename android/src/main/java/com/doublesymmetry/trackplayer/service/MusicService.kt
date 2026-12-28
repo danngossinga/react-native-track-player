@@ -132,8 +132,8 @@ class MusicService : HeadlessJsTaskService() {
      * Brings the crossfade backend's audio focus in line with [orchestrator] (CrossfadeAudioFocus
      * acts on the rising edge of "means to play"). Called after every authoritative snapshot and
      * when a crossfade backend becomes the active one (its activation publishes no snapshot).
-     * After the surface publish, so the foreground service runs before the request (Android 15+
-     * refuses focus to a background app).
+     * After the surface publish, so the foreground service runs before the request (apps that
+     * target Android 15 may be refused focus from the background; to be checked on a phone).
      */
     private fun syncCrossfadeAudioFocus(orchestrator: AndroidPlaybackOrchestrator) {
         if (orchestratorHandlesAudioFocus) return

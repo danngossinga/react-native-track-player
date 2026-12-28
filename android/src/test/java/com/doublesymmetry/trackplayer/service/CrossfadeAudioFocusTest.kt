@@ -111,7 +111,23 @@ class CrossfadeAudioFocusTest {
         focus.onPlayback(false, false)
         focus.onPlayback(true, false)
         assertEquals(2, port.requests)
+        assertEquals(1, port.abandons)
         assertFalse(interrupted)
+    }
+
+    @Test
+    fun aRefusedPlayDuringAShortLossLeavesNoRequestBehind() {
+        val port = FakePort()
+        val focus = focus(port)
+        focus.onPlayback(true, false)
+        port.onChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        focus.onPlayback(false, false)
+        port.grant = false
+        focus.onPlayback(true, false)
+        // The first request and the refused one are both given back.
+        assertEquals(2, port.abandons)
+        assertFalse(focus.held)
+        assertEquals(listOf(true to false, true to true), reports)
     }
 
     @Test
