@@ -1,14 +1,16 @@
 package com.doublesymmetry.trackplayer.service
 
+import com.doublesymmetry.kotlinaudio.models.AudioPlayerState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * InterruptionForegroundHold: a short interruption keeps the media service in the foreground until
- * it ends, a loss for good, a play or the limit (Djeeloo 2026-12-28: the resume after a call ran
- * without a foreground service when the app was in the background).
+ * InterruptionForegroundHold and interruptionKeepsForeground: a short interruption keeps a player
+ * that was playing in the foreground until a real play, a stop, a loss for good, the focus back
+ * plus the grace, or the limit (Djeeloo 2026-12-28: the resume after a call ran without a
+ * foreground service when the app was in the background).
  */
 class InterruptionForegroundHoldTest {
     private class FakeScheduler : InterruptionForegroundHold.Scheduler {
@@ -26,85 +28,138 @@ class InterruptionForegroundHoldTest {
     }
 
     private val scheduler = FakeScheduler()
-    private var changes = 0
+    private var ends = 0
     private var limit = 600_000L
-    private val hold = InterruptionForegroundHold({ limit }, { 5_000L }, scheduler) { changes++ }
+    private var grace = 5_000L
+    private val hold = InterruptionForegroundHold({ limit }, { grace }, scheduler) { ends++ }
+
+    /** A call while playing, then the library's pause. */
+    private fun callWhilePlaying() {
+        hold.onPlayback(playWhenReady = true, releasing = false)
+        hold.onRemoteDuck(paused = true, permanent = false, playing = true)
+        hold.onPlayback(playWhenReady = false, releasing = false)
+    }
 
     @Test
     fun aShortLossHoldsUntilTheResumeThatFollowsTheFocus() {
-        hold.onRemoteDuck(paused = true, permanent = false)
+        callWhilePlaying()
         assertTrue(hold.active)
-        assertEquals(600_000L, scheduler.delayMs)
         // The focus comes back: still held, so the library's resume runs in the foreground.
-        hold.onRemoteDuck(paused = false, permanent = false)
+        hold.onRemoteDuck(paused = false, permanent = false, playing = false)
         assertTrue(hold.active)
         assertEquals(5_000L, scheduler.delayMs)
-        hold.end()
+        hold.onPlayback(playWhenReady = true, releasing = false)
         assertFalse(hold.active)
         assertEquals(null, scheduler.task)
-        assertEquals(2, changes)
+        assertEquals(1, ends)
+    }
+
+    @Test
+    fun snapshotsThatStillPlayBeforeThePauseKeepTheHold() {
+        hold.onPlayback(playWhenReady = true, releasing = false)
+        hold.onRemoteDuck(paused = true, permanent = false, playing = true)
+        hold.onPlayback(playWhenReady = true, releasing = false)
+        hold.onPlayback(playWhenReady = true, releasing = false)
+        assertTrue(hold.active)
+        assertEquals(0, ends)
+    }
+
+    @Test
+    fun aLossWhileAlreadyPausedStartsNothing() {
+        hold.onRemoteDuck(paused = true, permanent = false, playing = false)
+        assertFalse(hold.active)
+        assertEquals(null, scheduler.task)
     }
 
     @Test
     fun noResumeAfterTheFocusCameBackEndsTheHoldAfterTheGrace() {
-        hold.onRemoteDuck(paused = true, permanent = false)
-        hold.onRemoteDuck(paused = false, permanent = false)
+        callWhilePlaying()
+        hold.onRemoteDuck(paused = false, permanent = false, playing = false)
         scheduler.fire()
         assertFalse(hold.active)
-        assertEquals(2, changes)
+        assertEquals(1, ends)
+    }
+
+    @Test
+    fun aGraceOfZeroStillLeavesTheResumeItsFloor() {
+        grace = 0L
+        callWhilePlaying()
+        hold.onRemoteDuck(paused = false, permanent = false, playing = false)
+        assertEquals(InterruptionForegroundHold.MIN_RESUME_GRACE_MS, scheduler.delayMs)
+    }
+
+    @Test
+    fun aNewLossDuringTheGraceHoldsAgainWithTheFullLimit() {
+        callWhilePlaying()
+        hold.onRemoteDuck(paused = false, permanent = false, playing = false)
+        // The player is still paused (no resume yet), but the hold carries on.
+        hold.onRemoteDuck(paused = true, permanent = false, playing = false)
+        assertTrue(hold.active)
+        assertEquals(600_000L, scheduler.delayMs)
+        assertEquals(0, ends)
+    }
+
+    @Test
+    fun aSecondFocusReturnRestartsTheGrace() {
+        callWhilePlaying()
+        hold.onRemoteDuck(paused = false, permanent = false, playing = false)
+        val first = scheduler.task
+        hold.onRemoteDuck(paused = false, permanent = false, playing = false)
+        assertTrue(scheduler.task !== first)
+        assertTrue(hold.active)
     }
 
     @Test
     fun theFocusComingBackWithoutAHoldDoesNothing() {
-        hold.onRemoteDuck(paused = false, permanent = false)
+        hold.onRemoteDuck(paused = false, permanent = false, playing = false)
         assertFalse(hold.active)
         assertEquals(null, scheduler.task)
-        assertEquals(0, changes)
+        assertEquals(0, ends)
     }
 
     @Test
-    fun aLossForGoodDoesNotHold() {
-        hold.onRemoteDuck(paused = true, permanent = true)
+    fun aLossForGoodEndsTheHold() {
+        callWhilePlaying()
+        hold.onRemoteDuck(paused = true, permanent = true, playing = false)
         assertFalse(hold.active)
-        assertEquals(0, changes)
-    }
-
-    @Test
-    fun aLossForGoodAfterAShortOneEndsTheHold() {
-        hold.onRemoteDuck(paused = true, permanent = false)
-        hold.onRemoteDuck(paused = true, permanent = true)
-        assertFalse(hold.active)
-        assertEquals(2, changes)
+        assertEquals(1, ends)
     }
 
     @Test
     fun theLimitEndsTheHoldAndIsReadAtEachStart() {
-        hold.onRemoteDuck(paused = true, permanent = false)
+        callWhilePlaying()
+        assertEquals(600_000L, scheduler.delayMs)
         scheduler.fire()
         assertFalse(hold.active)
-        assertEquals(2, changes)
+        assertEquals(1, ends)
         limit = 30_000L
-        hold.onRemoteDuck(paused = true, permanent = false)
+        hold.onPlayback(playWhenReady = true, releasing = false)
+        hold.onRemoteDuck(paused = true, permanent = false, playing = true)
         assertEquals(30_000L, scheduler.delayMs)
     }
 
     @Test
-    fun aNewShortLossStartsAFreshLimit() {
-        hold.onRemoteDuck(paused = true, permanent = false)
-        val first = scheduler.task
-        hold.onRemoteDuck(paused = true, permanent = false)
-        assertTrue(hold.active)
-        assertTrue(scheduler.task !== first)
+    fun aStopEndsItAndAnEndWithoutAHoldSaysNothing() {
+        hold.end()
+        assertEquals(0, ends)
+        callWhilePlaying()
+        hold.onPlayback(playWhenReady = false, releasing = true)
+        assertFalse(hold.active)
+        assertEquals(null, scheduler.task)
+        assertEquals(1, ends)
     }
 
     @Test
-    fun aPlayOrAStopEndsItAndAnEndWithoutAHoldSaysNothing() {
-        hold.end()
-        assertEquals(0, changes)
-        hold.onRemoteDuck(paused = true, permanent = false)
-        hold.end()
-        assertFalse(hold.active)
-        assertEquals(null, scheduler.task)
-        assertEquals(2, changes)
+    fun thePausedPlayerStaysInTheForegroundOnlyWhileHeld() {
+        assertTrue(interruptionKeepsForeground(true, false, AudioPlayerState.PAUSED))
+        // A seek or skip made while paused loads with play-when-ready false: still held.
+        assertTrue(interruptionKeepsForeground(true, false, AudioPlayerState.LOADING))
+        assertFalse(interruptionKeepsForeground(false, false, AudioPlayerState.PAUSED))
+        // Playing: the usual rules decide.
+        assertFalse(interruptionKeepsForeground(true, true, AudioPlayerState.PLAYING))
+        for (state in listOf(AudioPlayerState.STOPPED, AudioPlayerState.ENDED, AudioPlayerState.IDLE, AudioPlayerState.ERROR)) {
+            assertFalse(interruptionKeepsForeground(true, false, state))
+        }
+        assertFalse(interruptionKeepsForeground(true, false, null))
     }
 }

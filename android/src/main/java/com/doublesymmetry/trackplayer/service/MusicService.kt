@@ -109,6 +109,7 @@ class MusicService : HeadlessJsTaskService() {
     private var audioInterrupted = false
     /** The longest a short interruption keeps the service in the foreground (`interruptionForegroundHoldMs`). */
     private val interruptionForegroundHoldLimit = TimeoutSetting(DEFAULT_INTERRUPTION_FOREGROUND_HOLD_MS)
+    /** Runs the hold's limit and resume-grace timers on the main thread. */
     private val interruptionHoldHandler by lazy { Handler(Looper.getMainLooper()) }
     /**
      * Keeps a player paused by a call in the foreground, so the resume at its end may play from
@@ -131,9 +132,10 @@ class MusicService : HeadlessJsTaskService() {
                     pending = null
                 }
             },
-            changed = {
-                androidXfadeLog("interruption foreground hold active=${interruptionForegroundHold.active}")
-                orchestratedMediaSurface?.refreshForeground()
+            ended = {
+                androidXfadeLog("interruption foreground hold ended")
+                // A fresh snapshot (the last one's position may be old), only if crossfade leads.
+                refreshOrchestratedMediaSurface("interruption-hold")
                 standardForegroundRechecks.values.toList().forEach { it() }
             }
         )
@@ -160,7 +162,11 @@ class MusicService : HeadlessJsTaskService() {
             report = { paused, permanent ->
                 androidXfadeLog("audio_focus change paused=$paused permanent=$permanent")
                 // Before the event: the library's pause publishes with the hold already on.
-                interruptionForegroundHold.onRemoteDuck(paused, permanent)
+                interruptionForegroundHold.onRemoteDuck(
+                    paused,
+                    permanent,
+                    playing = playbackOrchestrator?.playWhenReady == true
+                )
                 emit(MusicEvents.BUTTON_DUCK, Bundle().apply {
                     putBoolean(IS_FOCUS_LOSS_PERMANENT_KEY, permanent)
                     putBoolean(IS_PAUSED_KEY, paused)
@@ -201,6 +207,8 @@ class MusicService : HeadlessJsTaskService() {
     private fun stopCrossfadeAudioFocus() {
         focusSyncTarget = null
         if (crossfadeAudioFocusLazy.isInitialized()) crossfadeAudioFocus.stopped()
+        // The focus is given back: no "focus back" will end the hold, so end it here.
+        endInterruptionForegroundHold()
     }
     private fun syncCrossfadeAudioFocusNow(orchestrator: AndroidPlaybackOrchestrator) {
         if (orchestratorHandlesAudioFocus) return
@@ -523,8 +531,13 @@ class MusicService : HeadlessJsTaskService() {
                     // Sent on every state change (after its playback-state), not only when the
                     // mapped state changes, so no play or pause flip of playWhenReady is lost.
                     publishPingPongPlayWhenReady(created.playWhenReady, force = false)
-                    // Playing again (the resume, or the fan): the interruption hold is over.
-                    if (created.playWhenReady) endInterruptionForegroundHold()
+                    // A real play (the resume, or the fan) or a stop ends the interruption hold.
+                    if (interruptionForegroundHoldLazy.isInitialized()) {
+                        interruptionForegroundHold.onPlayback(
+                            created.playWhenReady,
+                            InterruptionForegroundHold.releases(created.playbackState)
+                        )
+                    }
                     orchestratedMediaSurface?.publish(snapshot, "orchestrator")
                     syncCrossfadeAudioFocus(created)
                 }
@@ -548,7 +561,7 @@ class MusicService : HeadlessJsTaskService() {
             deactivateExclusiveControlSurface = { physicalDeactivation ->
                 playbackControlOwnerRegistry.deactivate(identity, physicalDeactivation)
             },
-            interruptionHoldsForeground = {
+            interruptionHoldActive = {
                 interruptionForegroundHoldLazy.isInitialized() && interruptionForegroundHold.active
             },
             delegate = object : AndroidOrchestratedMediaSurfaceDelegate {
@@ -1579,6 +1592,7 @@ class MusicService : HeadlessJsTaskService() {
         var notification: Notification? = null
         var stopForegroundWhenNotOngoing = false
         var removeNotificationWhenNotOngoing = false
+        /** The latest state, for the interruption hold (interruptionKeepsForeground). */
         var lastState: AudioPlayerState? = null
 
         fun startForegroundIfNecessary() {
@@ -1640,27 +1654,34 @@ class MusicService : HeadlessJsTaskService() {
             if (!isActivePlayer(source, identity)) return@collectWithAdmission
             stateCount++
             lastState = it
-            // Playing again (the resume, or the fan): the interruption hold is over.
-            if (it == AudioPlayerState.PLAYING) endInterruptionForegroundHold()
-            if (it in loadingStates) return@collectWithAdmission
-            // Skip initial idle state, since we are only interested when
-            // state becomes idle after not being idle
-            stopForegroundWhenNotOngoing = stateCount > 1 && it in backgroundableStates
-            removeNotificationWhenNotOngoing = stopForegroundWhenNotOngoing && it in removableStates
+            if (it !in loadingStates) {
+                // Skip initial idle state, since we are only interested when
+                // state becomes idle after not being idle
+                stopForegroundWhenNotOngoing = stateCount > 1 && it in backgroundableStates
+                removeNotificationWhenNotOngoing = stopForegroundWhenNotOngoing && it in removableStates
+            }
+            // After the flags: a real play (the resume, or the fan) or a stop ends the hold, and
+            // its re-check then reads this state, not the paused one.
+            if (interruptionForegroundHoldLazy.isInitialized()) {
+                interruptionForegroundHold.onPlayback(
+                    source.playWhenReady,
+                    InterruptionForegroundHold.releases(it)
+                )
+            }
         }
 
         fun shouldStopForeground(): Boolean {
             // Paused by a call that may still give the music back: stay in the foreground, so the
             // resume may play from the background (InterruptionForegroundHold).
-            if (lastState == AudioPlayerState.PAUSED && interruptionForegroundHoldLazy.isInitialized() &&
-                interruptionForegroundHold.active
+            if (interruptionForegroundHoldLazy.isInitialized() &&
+                interruptionKeepsForeground(interruptionForegroundHold.active, source.playWhenReady, lastState)
             ) return false
             return stopForegroundWhenNotOngoing && (removeNotificationWhenNotOngoing || isForegroundService())
         }
         // The hold ended with the player still paused: leave the foreground now, as a pause
         // would have (its grace period has gone by during the hold).
         standardForegroundRechecks[identity] = {
-            if (isActivePlayer(source, identity) && shouldStopForeground()) {
+            if (isActivePlayer(source, identity) && !source.playWhenReady && shouldStopForeground()) {
                 @Suppress("DEPRECATION")
                 stopForeground(removeNotificationWhenNotOngoing)
             }
@@ -1736,7 +1757,11 @@ class MusicService : HeadlessJsTaskService() {
         ownerScope.collectWithAdmission(source.event.onAudioFocusChanged, admission) {
             if (!isActivePlayer(source, identity)) return@collectWithAdmission
             // Before the event, as in crossfade mode (InterruptionForegroundHold).
-            interruptionForegroundHold.onRemoteDuck(it.isPaused, it.isFocusLostPermanently)
+            interruptionForegroundHold.onRemoteDuck(
+                it.isPaused,
+                it.isFocusLostPermanently,
+                playing = source.playWhenReady
+            )
             Bundle().apply {
                 putBoolean(IS_FOCUS_LOSS_PERMANENT_KEY, it.isFocusLostPermanently)
                 putBoolean(IS_PAUSED_KEY, it.isPaused)

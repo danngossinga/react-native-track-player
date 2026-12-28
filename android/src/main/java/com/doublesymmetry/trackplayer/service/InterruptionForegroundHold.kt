@@ -1,5 +1,7 @@
 package com.doublesymmetry.trackplayer.service
 
+import com.doublesymmetry.kotlinaudio.models.AudioPlayerState
+
 /**
  * Keeps the media service in the foreground while a short audio interruption (a call, an alarm)
  * holds the music paused and may still give it back, for at most [limitMs].
@@ -14,16 +16,19 @@ package com.doublesymmetry.trackplayer.service
  * https://developer.android.com/about/versions/17/changes/bg-audio
  *
  * What it does:
- * - a short loss starts the hold (`remote-duck` paused, not for good); the service's foreground
- *   rules keep a PAUSED player in the foreground while it lasts;
- * - a play, a stop, a loss for good or [limitMs] going by ends it; the foreground rules then
- *   apply as before (a pause left in place leaves the foreground);
- * - the focus coming back does not end it at once: the library's resume comes a moment later,
- *   and leaving the foreground before it would bring back the refused start. The hold then lasts
- *   [resumeGraceMs] more (the service's `stopForegroundGracePeriod`), or until the play;
- * - [changed] runs on every start and end, so the service re-reads its foreground state.
- * A new short loss starts a fresh hold with a fresh limit. [limitMs] is read at each start
- * (option `interruptionForegroundHoldMs`, default [DEFAULT_INTERRUPTION_FOREGROUND_HOLD_MS]).
+ * - a short loss while the player means to play starts the hold. A loss while it is already
+ *   paused starts nothing: the hold keeps a foreground the player had, it never starts one;
+ * - while it lasts, [interruptionKeepsForeground] keeps the paused player in the foreground;
+ * - a real play (the rising edge of play-when-ready: the resume, or the fan's play), a stop, a
+ *   loss for good, or [limitMs] going by ends it, and [ended] runs so the service re-reads its
+ *   foreground state (a pause left in place then leaves the foreground);
+ * - the focus coming back does not end it at once: the library's resume comes a moment later, and
+ *   leaving the foreground before it would bring back the refused start. It then lasts
+ *   [resumeGraceMs] more, at least [MIN_RESUME_GRACE_MS];
+ * - a fan who seeks or skips during the call keeps the hold until the focus comes back plus the
+ *   grace (bounded by [limitMs]); accepted, the service only stays in the foreground a little longer.
+ * [limitMs] is read when a hold starts: a changed option applies to the next call, as the output
+ * warm-up's limit does (OutputWarmUp).
  *
  * Pure logic behind [Scheduler], tested on the JVM (InterruptionForegroundHoldTest). Main thread.
  */
@@ -31,7 +36,7 @@ internal class InterruptionForegroundHold(
     private val limitMs: () -> Long,
     private val resumeGraceMs: () -> Long,
     private val scheduler: Scheduler,
-    private val changed: () -> Unit
+    private val ended: () -> Unit
 ) {
     /** Runs a task later on the main thread; [cancel] drops it if it has not run. */
     interface Scheduler {
@@ -41,42 +46,83 @@ internal class InterruptionForegroundHold(
 
     var active = false
         private set
+    private var lastPlayWhenReady = false
 
     /**
-     * A `remote-duck` report: a short loss starts the hold, the focus coming back leaves it
-     * [resumeGraceMs] for the resume, a loss for good ends it.
+     * A `remote-duck` report. [playing]: whether the player meant to play when it came. A short
+     * loss starts the hold (or a fresh one), the focus coming back leaves [resumeGraceMs] for the
+     * resume, a loss for good ends it.
      */
-    fun onRemoteDuck(paused: Boolean, permanent: Boolean) {
+    fun onRemoteDuck(paused: Boolean, permanent: Boolean, playing: Boolean) {
         when {
             permanent -> end()
-            paused -> start()
+            paused -> if (playing || active) start(playing)
             active -> {
                 scheduler.cancel()
-                scheduler.schedule(resumeGraceMs()) { end() }
+                scheduler.schedule(maxOf(MIN_RESUME_GRACE_MS, resumeGraceMs())) { end() }
             }
         }
     }
 
-    /** The player plays again, stops, or the service goes: the hold is over. */
+    /**
+     * The player's latest state, on every snapshot or state change. A rising edge of
+     * [playWhenReady] (paused, then playing) or a [releasing] state (stopped, ended, idle, failed)
+     * ends the hold; a snapshot that still plays before the library's pause does not.
+     */
+    fun onPlayback(playWhenReady: Boolean, releasing: Boolean) {
+        val rising = playWhenReady && !lastPlayWhenReady
+        lastPlayWhenReady = playWhenReady
+        if (releasing || rising) end()
+    }
+
+    /** The service goes, or the backend hands over: the hold is over. */
     fun end() {
         scheduler.cancel()
         if (!active) return
         active = false
-        changed()
+        ended()
     }
 
-    private fun start() {
+    private fun start(playing: Boolean) {
         scheduler.cancel()
         active = true
+        if (playing) lastPlayWhenReady = true
         scheduler.schedule(limitMs()) { end() }
-        changed()
+    }
+
+    companion object {
+        /**
+         * The shortest wait for the library's resume after the focus comes back, whatever
+         * `stopForegroundGracePeriod` says (0 would end the hold before the resume arrives). The
+         * resume took 53 ms after the focus on the emulator (2026-12-28); 2 s leaves a slow bridge room.
+         */
+        const val MIN_RESUME_GRACE_MS = 2_000L
+
+        private val RELEASED_STATES = setOf(
+            AudioPlayerState.STOPPED, AudioPlayerState.ENDED, AudioPlayerState.IDLE, AudioPlayerState.ERROR
+        )
+
+        /** Whether [state] gives the foreground up whatever the hold says (stopped, ended, idle, failed). */
+        fun releases(state: AudioPlayerState?): Boolean = state in RELEASED_STATES
     }
 }
 
 /**
+ * Whether a player that does not mean to play stays in the foreground for an interruption hold:
+ * paused, or loading a seek or skip made while paused, never stopped, ended, idle or failed.
+ * Read by the crossfade media surface and the standard backend's foreground rules.
+ */
+internal fun interruptionKeepsForeground(
+    holdActive: Boolean,
+    playWhenReady: Boolean,
+    state: AudioPlayerState?
+): Boolean = holdActive && !playWhenReady && state != null && !InterruptionForegroundHold.releases(state)
+
+/**
  * Android's background audio guidance names transient interruptions "under 10 minutes"
- * (https://developer.android.com/about/versions/17/changes/bg-audio): a call longer than that
- * leaves the foreground, and its end no longer resumes in the background.
+ * (https://developer.android.com/about/versions/17/changes/bg-audio). After that the service
+ * leaves the foreground; the library's resume at the call's end still plays, but Android refuses
+ * the foreground from the background (Android 17 then silences it). Raise the option for longer calls.
  */
 internal const val DEFAULT_INTERRUPTION_FOREGROUND_HOLD_MS = 600_000L
 internal const val INTERRUPTION_FOREGROUND_HOLD_KEY = "interruptionForegroundHoldMs"
