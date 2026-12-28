@@ -4,6 +4,7 @@ import com.doublesymmetry.kotlinaudio.models.AudioPlayerState
 import com.doublesymmetry.kotlinaudio.models.MediaType
 import com.doublesymmetry.trackplayer.model.Track
 import com.doublesymmetry.trackplayer.model.TrackAudioItem
+import com.doublesymmetry.trackplayer.model.TrackQueueIds
 import com.doublesymmetry.trackplayer.module.completePlaybackCommand
 import com.doublesymmetry.trackplayer.utils.RejectionException
 import com.google.android.exoplayer2.Player
@@ -133,6 +134,45 @@ class AndroidPlaybackOrchestratorCancellationTest {
             assertEquals(snapshot, delegate.snapshots.last())
         } finally {
             orchestrator.release()
+        }
+    }
+
+    // Djeeloo DJE-313 (2026-12-28): a song renamed in the store is relabelled with
+    // updateMetadataForTrack, which sets the queue again with a new item for the same Track. The
+    // playing song is found again by its queue id. Ids taken from the clock were shared by a whole
+    // album made in the same millisecond, the match was refused and the song stopped.
+    @Test
+    fun relabellingThePlayingTrackKeepsItPlayingOnlyWhenQueueIdsAreUnique() = runTest {
+        for (unique in listOf(true, false)) {
+            val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+                backgroundScope,
+                RecordingOrchestratorDelegate(),
+                FakeCrossfadeEngine("engineA"),
+                FakeCrossfadeEngine("engineB")
+            )
+            try {
+                val items = testItems(3)
+                items.forEach { it.track.setQueueId(if (unique) TrackQueueIds.next() else 42L) }
+                orchestrator.setQueue(items)
+                orchestrator.play()
+                orchestrator.skip(1)
+
+                val renamed = items[1].copy(title = "Renamed")
+                orchestrator.setQueue(listOf(items[0], renamed, items[2]))
+
+                val snapshot = orchestrator.snapshot()
+                if (unique) {
+                    assertEquals(1, snapshot.currentIndex)
+                    assertTrue(snapshot.currentItem === renamed)
+                    assertTrue(snapshot.playWhenReady)
+                } else {
+                    // The old shared id: the song was stopped (the bug this test keeps away).
+                    assertEquals(-1, snapshot.currentIndex)
+                    assertFalse(snapshot.playWhenReady)
+                }
+            } finally {
+                orchestrator.release()
+            }
         }
     }
 
@@ -1026,6 +1066,12 @@ class AndroidPlaybackOrchestratorCancellationTest {
             title = "Track $index",
             duration = 60_000L
         )
+    }
+
+    private fun Track.setQueueId(id: Long) {
+        val field = Track::class.java.getDeclaredField("queueId")
+        field.isAccessible = true
+        field.setLong(this, id)
     }
 
     private fun allocateTrack(): Track {
