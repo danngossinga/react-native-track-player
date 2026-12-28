@@ -319,8 +319,6 @@ internal class AndroidPlaybackOrchestrator private constructor(
         val previousQueueId = previousItem?.track?.queueId
         val oldPositionMs = positionMs
         val nextQueue = items.toList()
-        val queueChanged = queue.size != nextQueue.size ||
-            queue.indices.any { index -> queue[index] !== nextQueue[index] }
         // As on iOS, where a metadata update edits the track in place and an unchanged queue returns
         // at once: the same tracks in the same order do not cancel a start being waited for. (A
         // queue set from JS has new track objects, so it is a new queue, as on iOS.)
@@ -331,13 +329,15 @@ internal class AndroidPlaybackOrchestrator private constructor(
             notifySnapshotChanged()
             return
         }
-        // Djeeloo (2026-12-28, rename proof of app PR 495): a label-only change (title, artist,
-        // album, artwork) of the same tracks, as updateMetadataForTrack makes, plays nothing
-        // differently. As on iOS, where Track.updateMetadata edits the track in place, it only
-        // swaps the items and refreshes the media surface: an armed fade stays armed, the
-        // prepared next song stays prepared and a fade under way runs to its end. Before, the
-        // queue sync below cancelled the armed fade, reset the standby engine and prepared the
-        // next song again (parity matrix row XF-META-01).
+        // Djeeloo (2026-12-28, rename proof of app PR 495): a change of metadata alone (title,
+        // artist, album, artwork, length) of the same tracks, as updateMetadataForTrack makes,
+        // plays nothing differently. As on iOS, where Track.updateMetadata edits the track in
+        // place, it only swaps the items and refreshes the media surface: an armed fade stays
+        // armed, the prepared next song stays prepared and a fade under way runs to its end. The
+        // length is read from the queue when it is used, as iOS reads it. Before, the queue sync
+        // below cancelled the armed fade, reset the standby engine and prepared the next song
+        // again (parity matrix row XF-META-01). An unchanged queue also returns here, as on iOS,
+        // so everything below handles a queue that really changed.
         if (sameTracks && queue.indices.all { index -> playsTheSame(queue[index], nextQueue[index]) }) {
             queue = nextQueue
             notifySnapshotChanged()
@@ -354,11 +354,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
             queueIdIndex >= 0 -> queueIdIndex
             else -> -1
         }
-        val invalidatedQueueJobs = if (queueChanged) {
-            listOfNotNull(preloadJob, standbyMaintenanceJob).distinct()
-        } else {
-            emptyList()
-        }
+        val invalidatedQueueJobs = listOfNotNull(preloadJob, standbyMaintenanceJob).distinct()
 
         val wasCrossfading = activeCrossfadeCancellation != null
         val invalidated = operationController.invalidate("queue")
@@ -371,15 +367,13 @@ internal class AndroidPlaybackOrchestrator private constructor(
             cancelCrossfade("queue", promoteIncoming = true)
         }
 
-        if (queueChanged) {
-            queueGeneration += 1
-            preloadJob?.cancel()
-            preloadJob = null
-            standbyMaintenanceJob?.cancel()
-            standbyMaintenanceJob = null
-            preloadTargetIndex = null
-            standbyEngine.reset()
-        }
+        queueGeneration += 1
+        preloadJob?.cancel()
+        preloadJob = null
+        standbyMaintenanceJob?.cancel()
+        standbyMaintenanceJob = null
+        preloadTargetIndex = null
+        standbyEngine.reset()
 
         queue = nextQueue
         if (previousItem != null && retainedIndex < 0) {
@@ -403,10 +397,9 @@ internal class AndroidPlaybackOrchestrator private constructor(
             pauseCancelledStart()
         } else if (standbyOnlyInterrupted && !wasCrossfading) {
             // As on iOS: only the standby engine loses the song it was loading, and a preload the
-            // preparation cancelled gives its state back. Unlike iOS, an unchanged queue still
-            // drops the preparation: the caller gets 'cancelled' and must prepare the fade again.
+            // preparation cancelled gives its state back.
             standbyEngine.reset()
-            if (queueChanged && state == AndroidPlaybackOrchestratorState.PRELOADING_NEXT) {
+            if (state == AndroidPlaybackOrchestratorState.PRELOADING_NEXT) {
                 setState(
                     if (playWhenReady) AndroidPlaybackOrchestratorState.PLAYING_SINGLE
                     else AndroidPlaybackOrchestratorState.PAUSED
@@ -419,7 +412,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
             activeEngine.reset()
             standbyEngine.reset()
             setState(AndroidPlaybackOrchestratorState.STOPPED)
-        } else if (queueChanged && state == AndroidPlaybackOrchestratorState.PRELOADING_NEXT) {
+        } else if (state == AndroidPlaybackOrchestratorState.PRELOADING_NEXT) {
             setState(
                 if (playWhenReady) AndroidPlaybackOrchestratorState.PLAYING_SINGLE
                 else AndroidPlaybackOrchestratorState.PAUSED
@@ -427,9 +420,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
         } else {
             notifySnapshotChanged()
         }
-        if (queueChanged) {
-            recoverStandbyAfterQueueChange(invalidatedQueueJobs)
-        }
+        recoverStandbyAfterQueueChange(invalidatedQueueJobs)
         androidXfadeLog("queue sync size=${queue.size} currentIndex=$currentIndex")
     }
 
@@ -1350,17 +1341,18 @@ internal class AndroidPlaybackOrchestrator private constructor(
         queue.getOrNull(index)?.let { playsTheSame(it, item) } == true
 
     /**
-     * Whether two queue items play the same sound: the same Track (so the same queue id, address,
-     * headers and user agent, which only its constructor sets) with the same address, media type
-     * and length. Labels and artwork may differ: a relabelled item replaces the old one without
-     * any playback work (see setQueue).
+     * Whether two queue items play the same sound: the same Track (so the same queue id, headers
+     * and user agent, which only its constructor sets) with the same address and media type.
+     * Labels, artwork and length may differ: such an item replaces the old one without any
+     * playback work (see setQueue). An update that changes the app's `id` changes the engines'
+     * track key (AndroidCrossfadeEngine.trackKeyFor): they then load that song again when they
+     * next need it, not at once.
      */
     private fun playsTheSame(current: TrackAudioItem, next: TrackAudioItem): Boolean =
         current === next || (
             current.track === next.track &&
                 current.audioUrl == next.audioUrl &&
-                current.type == next.type &&
-                current.duration == next.duration
+                current.type == next.type
             )
 
     private fun canPreload(index: Int): Boolean {
