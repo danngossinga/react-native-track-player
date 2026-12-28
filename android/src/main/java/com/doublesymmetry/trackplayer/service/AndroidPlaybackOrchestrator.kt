@@ -798,7 +798,14 @@ internal class AndroidPlaybackOrchestrator private constructor(
                 val startNowSignal = CompletableDeferred<Unit>()
                 scheduledCrossfadeStartNow = startNowSignal
                 try {
-                    delayChecked(waitDelayMs, runId, cancellation, startNowSignal, untilPositionMs = waitUntil.toLong())
+                    delayChecked(
+                        waitDelayMs,
+                        runId,
+                        cancellation,
+                        startNowSignal,
+                        untilPositionMs = waitUntil.toLong(),
+                        fromIndex = fromIndex
+                    )
                 } finally {
                     if (scheduledCrossfadeStartNow === startNowSignal) scheduledCrossfadeStartNow = null
                 }
@@ -1438,26 +1445,32 @@ internal class AndroidPlaybackOrchestrator private constructor(
     }
 
     /**
-     * Waits [durationMs] in slices of at most 100 ms, or until the playing song reaches
-     * [untilPositionMs], whichever comes first. Djeeloo (2026-12-28, emulator): counting slices
-     * alone started 8 s fades 0.2 to 0.9 s late (each delay runs a little longer than asked), so
-     * the outgoing song ended before the fade and its volume fell at once. As on iOS (the
-     * scheduled start reads `currentTime` at each check), the song's position decides; the slice
-     * count stays as a bound for an engine whose position does not move.
+     * Waits until the playing song reaches [untilPositionMs], reading its position at each check
+     * (every 20 to 100 ms), as iOS reads `currentTime` before it starts a scheduled fade. Djeeloo
+     * (2026-12-28, emulator): counting 100 ms slices instead started 8 s fades 0.2 to 0.9 s late
+     * (each delay runs a little longer than asked), so the outgoing song ended before the fade
+     * and its volume fell at once; and a song that stalls or plays slower made the count start the
+     * fade early (parity row XF-WAIT-01). A song that stalls therefore waits as long as it stalls.
+     * Should another song start playing during the wait (a natural advance does not cancel an
+     * armed fade), its position says nothing about this fade: the wait then falls back to the
+     * [durationMs] count, as before.
      */
     private suspend fun delayChecked(
         durationMs: Long,
         runId: Int,
         cancellation: CompletableDeferred<Unit>,
-        startNow: CompletableDeferred<Unit>? = null,
-        untilPositionMs: Long? = null
+        startNow: CompletableDeferred<Unit>,
+        untilPositionMs: Long,
+        fromIndex: Int
     ) {
-        var remaining = durationMs
-        while (remaining > 0) {
+        var counted = 0L
+        while (true) {
             // A manual "next" asked for the armed fade to start right away.
-            if (startNow?.isCompleted == true) return
-            val untilPosition = untilPositionMs?.let { it - activeEngine.positionMs }
-            if (untilPosition != null && untilPosition <= 0L) return
+            if (startNow.isCompleted) return
+            val onTheSong = currentIndex == fromIndex
+            val leftMs = untilPositionMs - activeEngine.positionMs
+            if (onTheSong && leftMs <= 0L) break
+            if (!onTheSong && counted >= durationMs) break
             ensureCrossfadeRunActive(runId)
             activeEngine.playerErrorMessage?.let { message ->
                 androidXfadeLog("crossfade wait interrupted by active engine error=$message")
@@ -1466,10 +1479,18 @@ internal class AndroidPlaybackOrchestrator private constructor(
                     "crossfade_engine_error"
                 )
             }
-            val slice = min(min(remaining, 100L), untilPosition ?: Long.MAX_VALUE)
+            val slice = if (onTheSong) {
+                leftMs.coerceIn(WAIT_CHECK_MIN_MS, WAIT_CHECK_MAX_MS)
+            } else {
+                min(durationMs - counted, WAIT_CHECK_MAX_MS)
+            }
             delayCrossfade(slice, runId, cancellation, startNow)
-            remaining -= slice
+            counted += slice
         }
+        androidXfadeLog(
+            "crossfade wait over position=${activeEngine.positionMs} asked=$untilPositionMs " +
+                "counted=$counted computed=$durationMs"
+        )
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -1522,6 +1543,13 @@ internal class AndroidPlaybackOrchestrator private constructor(
     }
 
     internal companion object {
+        /**
+         * How often an armed fade reads the song's position while it waits: at most every 100 ms
+         * (the old slice), and no closer than 20 ms near the target, so a position stuck just
+         * short of it does not wake the loop every millisecond (iOS checks every 50-250 ms).
+         */
+        private const val WAIT_CHECK_MIN_MS = 20L
+        private const val WAIT_CHECK_MAX_MS = 100L
         /** The states from which the next song may be preloaded (crossfades excluded). */
         private val PRELOAD_STATES = setOf(
             AndroidPlaybackOrchestratorState.PLAYING_SINGLE,
