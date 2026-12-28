@@ -137,12 +137,13 @@ class AndroidPlaybackOrchestratorCancellationTest {
         }
     }
 
-    // Djeeloo DJE-313 (2026-12-28): a song renamed in the store is relabelled with
-    // updateMetadataForTrack, which sets the queue again with a new item for the same Track. The
-    // playing song is found again by its queue id. Ids taken from the clock were shared by a whole
-    // album made in the same millisecond, the match was refused and the song stopped.
+    // Djeeloo DJE-313 (2026-12-28): when the playing song comes back as another object, the
+    // queue sync finds it again by its queue id. Ids taken from the clock were shared by a whole
+    // album made in the same millisecond, the match was refused and the song stopped. (A change
+    // of metadata alone keeps the same Track and takes a short path that needs no id: see
+    // relabellingKeepsAnArmedFadeAndThePreparedSong.)
     @Test
-    fun relabellingThePlayingTrackKeepsItPlayingOnlyWhenQueueIdsAreUnique() = runTest {
+    fun replacingThePlayingItemKeepsItPlayingOnlyWhenQueueIdsAreUnique() = runTest {
         for (unique in listOf(true, false)) {
             val orchestrator = AndroidPlaybackOrchestrator.forTesting(
                 backgroundScope,
@@ -157,10 +158,10 @@ class AndroidPlaybackOrchestratorCancellationTest {
                 orchestrator.play()
                 orchestrator.skip(1)
 
-                // A new length goes through the full queue sync, which finds the playing song
-                // by its queue id. (A change of labels alone takes the short path, which keeps the
-                // same Track and needs no id: see relabellingKeepsAnArmedFadeAndThePreparedSong.)
-                val renamed = items[1].copy(title = "Renamed", duration = 61_000L)
+                // Another Track object with the same queue id: the full queue sync runs and
+                // finds the playing song by that id.
+                val sameId = allocateTrack().also { it.setQueueId(items[1].track.queueId) }
+                val renamed = items[1].copy(track = sameId, title = "Renamed")
                 orchestrator.setQueue(listOf(items[0], renamed, items[2]))
 
                 val snapshot = orchestrator.snapshot()
@@ -933,6 +934,8 @@ class AndroidPlaybackOrchestratorCancellationTest {
                 assertTrue(snapshot.currentItem === playingRenamed)
                 assertTrue(snapshot.playWhenReady)
                 assertTrue(delegate.activeTrackChanges.none { it.index == null })
+                // The next song is still the one loaded for the fade.
+                assertTrue(engineA.isPreparedFor(nextRenamed) || engineB.isPreparedFor(nextRenamed))
                 // Still armed: there is a waiting fade to cancel.
                 assertTrue(orchestrator.cancelScheduledCrossfade())
                 runCatching { armed.await() }

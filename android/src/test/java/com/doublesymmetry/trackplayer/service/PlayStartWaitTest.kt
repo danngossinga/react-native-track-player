@@ -635,8 +635,10 @@ class PlayStartWaitTest {
         rig.orchestrator.release()
     }
 
+    // Djeeloo (2026-12-28, parity row XF-META-01): a change of metadata alone no longer loads the
+    // next song again (iOS never did); it stays the prepared one, with its new title.
     @Test
-    fun onceTheIncomingWaitIsOverAMetadataUpdateLoadsTheNextSongAgain() = runTest {
+    fun onceTheIncomingWaitIsOverAMetadataUpdateKeepsTheNextSong() = runTest {
         val rig = Rig(this)
         rig.orchestrator.playStartTimeoutMs = { 2_000L }
         rig.orchestrator.setQueue(rig.items(3))
@@ -649,10 +651,12 @@ class PlayStartWaitTest {
             advanceTimeBy(2_000L)
             assertEquals("crossfade_play_start_timeout", this@runTest.code(fade))
         }
+        val preparesBefore = rig.b.prepares
         val renamed = items[1].copy(title = "New title")
         rig.orchestrator.setQueue(listOf(items[0], renamed, items[2]))
         runCurrent()
         assertTrue(rig.b.isPreparedFor(renamed))
+        assertEquals(preparesBefore, rig.b.prepares)
         rig.orchestrator.release()
     }
 
@@ -886,7 +890,8 @@ class PlayStartWaitTest {
             }
         override val currentVolume get() = volume
         override val playerErrorMessage get() = error
-        override fun isPreparedFor(item: TrackAudioItem) = preparedItem === item
+        // By address, as the real engine compares its track key (the app's id, else the address).
+        override fun isPreparedFor(item: TrackAudioItem) = preparedItem?.audioUrl == item.audioUrl
         override suspend fun prepare(item: TrackAudioItem, positionMs: Long, timeoutMs: Long, ticket: PlaybackOperationTicket?) {
             generation += 1
             prepares += 1
