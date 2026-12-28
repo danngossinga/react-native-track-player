@@ -847,7 +847,11 @@ internal class AndroidPlaybackOrchestrator private constructor(
             // still at 0.14 and fell to 0 at once. A tick that comes late moves the ramp on by
             // the time that really passed, as iOS now does.
             var lastTickAtMs: Long? = null
-            while (elapsedMs < durationMs) {
+            // The loop ends only by the breaks below, never on its condition: the tick that
+            // reaches the duration still runs the stall and end guards, as on iOS. Ending on the
+            // condition left the last interval unchecked, and once a late tick has shifted the
+            // ticks, the last check could fall under the stall grace (Greptile, PR 35).
+            while (true) {
                 ensureCrossfadeRunActive(runId)
                 val tickAtMs = monotonicClockMs()
                 lastTickAtMs?.let { previous ->
@@ -889,8 +893,8 @@ internal class AndroidPlaybackOrchestrator private constructor(
                     }
                     break
                 }
-                // Caught up to the end: finish in this tick, after the guards above, as iOS does,
-                // not one interval later.
+                // At the end (counted or caught up): finish in this tick, after the guards above,
+                // as iOS does.
                 if (elapsedMs >= durationMs) break
                 val progress = min(1.0, elapsedMs.toDouble() / rampDurationMs.toDouble())
                 val angle = progress * PI / 2.0
