@@ -156,6 +156,16 @@ export interface PlayerOptions {
    */
   stallStopMs?: number;
   /**
+   * Android, every backend: the longest, in milliseconds, a short audio interruption (a call, an
+   * alarm: `remote-duck` with `paused` and not `permanent`) keeps the media service in the
+   * foreground while the player is paused, so the resume at its end may play with the app in the
+   * background (Android 12+ refuses to start a foreground service from the background). The focus
+   * coming back keeps it `stopForegroundGracePeriod` more, for the resume; a play ends it. Defaults
+   * to 600000 (10 minutes, Android's bound for a transient interruption). Same bounds as
+   * `prepareTimeoutMs`. iOS needs no such hold and ignores it.
+   */
+  interruptionForegroundHoldMs?: number;
+  /**
    * iOS and Android: the longest, in milliseconds, the output stays warm after
    * `setOutputWarm(true)` when nobody ends it (no play, no `setOutputWarm(false)`). Defaults to
    * 10000. Same bounds and rules as `prepareTimeoutMs`.

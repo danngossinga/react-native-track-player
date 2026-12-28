@@ -79,7 +79,9 @@ internal class AndroidOrchestratedMediaSurface(
     private val scope: CoroutineScope,
     private val activateExclusiveControlSurface: (() -> Unit) -> Unit,
     private val deactivateExclusiveControlSurface: (() -> Unit) -> Unit,
-    private val delegate: AndroidOrchestratedMediaSurfaceDelegate
+    private val delegate: AndroidOrchestratedMediaSurfaceDelegate,
+    /** Whether a call holds the player paused and may give it back (InterruptionForegroundHold). */
+    private val interruptionHoldsForeground: () -> Boolean = { false }
 ) {
     private val notificationManager =
         service.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -194,6 +196,11 @@ internal class AndroidOrchestratedMediaSurface(
      */
     fun forgetSent() {
         publishPlan.forget()
+    }
+
+    /** The interruption hold started or ended: publish again, the foreground state may change. */
+    fun refreshForeground() {
+        lastSnapshot?.let { publish(it, "interruption-hold") }
     }
 
     private fun publishNow(snapshot: AndroidPlaybackSnapshot, reason: String) {
@@ -482,6 +489,10 @@ internal class AndroidOrchestratedMediaSurface(
     }
 
     private fun shouldBeForeground(snapshot: AndroidPlaybackSnapshot): Boolean {
+        // Paused by a call that may give the music back: stay in the foreground, or Android 12+
+        // refuses to bring the service back from the background for the resume
+        // (InterruptionForegroundHold).
+        if (snapshot.playbackState == AudioPlayerState.PAUSED && interruptionHoldsForeground()) return true
         return snapshot.playWhenReady &&
             snapshot.playbackState != AudioPlayerState.PAUSED &&
             snapshot.playbackState != AudioPlayerState.STOPPED &&
