@@ -65,6 +65,15 @@ class InterruptionForegroundHoldTest {
     }
 
     @Test
+    fun theFirstCallAfterTheServiceStartsIsHeldThroughSnapshotsThatStillPlay() {
+        // The hold is made at the first call: it has seen no snapshot before the loss.
+        hold.onRemoteDuck(paused = true, permanent = false, playing = true)
+        hold.onPlayback(playWhenReady = true, releasing = false)
+        assertTrue(hold.active)
+        assertEquals(0, ends)
+    }
+
+    @Test
     fun aLossWhileAlreadyPausedStartsNothing() {
         hold.onRemoteDuck(paused = true, permanent = false, playing = false)
         assertFalse(hold.active)

@@ -713,6 +713,9 @@ class MusicService : HeadlessJsTaskService() {
                     transitionGenerationSidecar,
                     suspendControlSurface = {
                         eventAdmission.suspendAdmission()
+                        // End a call's hold before hiding: its end publishes the surface again,
+                        // which would show it in the middle of the handover (review 2, N1).
+                        endInterruptionForegroundHold()
                         surface.hide()
                         // Handing over to another backend: give the focus back first, or the new
                         // player's own request would reach us as a loss for good and pause the
