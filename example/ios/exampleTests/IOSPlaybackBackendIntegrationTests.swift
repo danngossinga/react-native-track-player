@@ -1173,6 +1173,40 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         orchestrator.pause()
     }
 
+    /// Djeeloo (2026-12-28): the ramp counted its ticks, each a little longer than asked, so a
+    /// fade took longer than asked and the outgoing song could end before it. Here the ramp's
+    /// clock runs twice as fast as real time (every tick looks late by its own length): the ramp
+    /// follows the clock and a 4 s fade ends in about 2 s instead of 4 s or more.
+    func test_realOrchestratorRampWhoseTicksRunLateFollowsTheClock() throws {
+        let fixtureURL = try bundledAudioURL()
+        let first = makeTrack(id: "ramp-clock-first", url: fixtureURL, duration: 28.2)
+        let second = makeTrack(id: "ramp-clock-second", url: fixtureURL, duration: 28.2)
+        let clockStart = ProcessInfo.processInfo.systemUptime
+        let orchestrator = IOSPlaybackOrchestrator(monotonicNow: {
+            clockStart + (ProcessInfo.processInfo.systemUptime - clockStart) * 2
+        })
+        orchestrator.replaceQueue([first, second], currentIndex: 0)
+        let played = expectation(description: "orchestrator playing")
+        orchestrator.play { _ in played.fulfill() }
+        wait(for: [played], timeout: 10)
+
+        let faded = expectation(description: "fade completed")
+        let fadeResult = ObjectBox<Result<Void, Error>>()
+        let fadeCalledAt = ProcessInfo.processInfo.systemUptime
+        var fadeEndedAt = fadeCalledAt
+        orchestrator.crossFade(fadeDuration: 4_000, fadeInterval: 50, fadeToVolume: 1, waitUntil: 0) {
+            fadeResult.value = $0
+            fadeEndedAt = ProcessInfo.processInfo.systemUptime
+            faded.fulfill()
+        }
+        wait(for: [faded], timeout: 10)
+        XCTAssertNoThrow(try XCTUnwrap(fadeResult.value).get())
+        XCTAssertEqual(orchestrator.currentIndex, 1)
+        // Counted ticks alone take 4 s or more, plus the incoming song's start.
+        XCTAssertLessThan(fadeEndedAt - fadeCalledAt, 3.2)
+        orchestrator.pause()
+    }
+
     /// Time to sound (2026-12-06): a track the queue prepared and left paused starts from that
     /// item on play, as on Android, instead of being loaded a second time.
     func test_realOrchestratorPlayStartsFreshlyPreparedItemWithoutReloading() throws {

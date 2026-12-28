@@ -62,6 +62,10 @@ private final class IOSCrossfadeContext {
     let completionGate: PlaybackBackendCommandCompletion<Void>
     var elapsedMs: Int
     var lastRunningEmitMs: Int
+    /// When the last ramp tick ran (whole monotonic ms, as Android keeps it, so truncation errors
+    /// cancel from tick to tick); nil before the first tick and after a pause, so a paused
+    /// stretch never counts as fade time.
+    var lastTickAtMs: Int?
 
     init(
         runId: Int,
@@ -210,6 +214,8 @@ final class IOSPlaybackOrchestrator {
     private let crossfadeFinishAfterCommitHook: SynchronizationTestHook
     private let scheduledCrossfadeTimerHook: ScheduledCrossfadeTimerHook
     private let scheduledCrossfadeCancellationAfterClaimHook: SynchronizationTestHook
+    /// A monotonic clock (seconds) the fade ramp reads to catch up when its ticks run late.
+    private let monotonicNow: () -> TimeInterval
     /// The run whose scheduled fade is starting (its incoming player was told to play), under
     /// `crossfadeMutationLock`: `cancelScheduledCrossfade` leaves that fade alone.
     private var startingCrossfadeRunId: Int?
@@ -295,8 +301,10 @@ final class IOSPlaybackOrchestrator {
         scheduledCrossfadeTimerHook: @escaping ScheduledCrossfadeTimerHook = { check in
             _ = check()
         },
-        scheduledCrossfadeCancellationAfterClaimHook: @escaping SynchronizationTestHook = {}
+        scheduledCrossfadeCancellationAfterClaimHook: @escaping SynchronizationTestHook = {},
+        monotonicNow: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
+        self.monotonicNow = monotonicNow
         self.seekOperation = seekOperation
         self.standbyPrepareOperation = standbyPrepareOperation
         self.standbyMaintenanceScheduler = standbyMaintenanceScheduler
@@ -1518,6 +1526,19 @@ final class IOSPlaybackOrchestrator {
         }
         crossfadeRampAfterValidationHook()
 
+        // Djeeloo (2026-12-28, Android emulator, same design here): counting ticks alone, each a
+        // little longer than asked, stretched an 8 s ramp, so the outgoing song reached its end
+        // with its volume still at 0.14 and fell to 0 at once. A tick that comes late moves the
+        // ramp on by the time that really passed, as Android does.
+        let tickAtMs = Int((monotonicNow() * 1000).rounded(.down))
+        if let lastTickAtMs = context.lastTickAtMs {
+            let lateMs = tickAtMs - lastTickAtMs - context.intervalMs
+            if lateMs > 0 {
+                context.elapsedMs = min(context.durationMs, context.elapsedMs + lateMs)
+            }
+        }
+        context.lastTickAtMs = tickAtMs
+
         if context.elapsedMs >= 2000,
            standbyEngine.currentTime <= context.incomingStartTime + 0.2 {
             shouldFallback = true
@@ -1726,6 +1747,10 @@ final class IOSPlaybackOrchestrator {
 
     private func resumeCrossfadeRamp() {
         guard let context = crossfadeContext else { return }
+        // The paused stretch is not fade time.
+        crossfadeMutationLock.lock()
+        context.lastTickAtMs = nil
+        crossfadeMutationLock.unlock()
         runCrossfadeRamp(context: context) { _ in }
     }
 
