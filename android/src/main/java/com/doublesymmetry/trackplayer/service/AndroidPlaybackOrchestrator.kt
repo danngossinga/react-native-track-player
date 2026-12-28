@@ -855,6 +855,8 @@ internal class AndroidPlaybackOrchestrator private constructor(
                     if (lateMs > 0L) elapsedMs = min(durationMs, elapsedMs + lateMs)
                 }
                 lastTickAtMs = tickAtMs
+                // Caught up to the end: finish in this tick, as iOS does, not one interval later.
+                if (elapsedMs >= durationMs) break
                 if (!playWhenReady) {
                     ensurePlaybackStillActiveForCrossfade(fromIndex, toIndex, "Crossfade was cancelled because playback is paused.")
                 }

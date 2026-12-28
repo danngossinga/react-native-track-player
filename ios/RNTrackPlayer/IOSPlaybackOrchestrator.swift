@@ -62,9 +62,10 @@ private final class IOSCrossfadeContext {
     let completionGate: PlaybackBackendCommandCompletion<Void>
     var elapsedMs: Int
     var lastRunningEmitMs: Int
-    /// When the last ramp tick ran (monotonic seconds); nil before the first tick and after a
-    /// pause, so a paused stretch never counts as fade time.
-    var lastTickAt: TimeInterval?
+    /// When the last ramp tick ran (whole monotonic ms, as Android keeps it, so truncation errors
+    /// cancel from tick to tick); nil before the first tick and after a pause, so a paused
+    /// stretch never counts as fade time.
+    var lastTickAtMs: Int?
 
     init(
         runId: Int,
@@ -1529,14 +1530,14 @@ final class IOSPlaybackOrchestrator {
         // little longer than asked, stretched an 8 s ramp, so the outgoing song reached its end
         // with its volume still at 0.14 and fell to 0 at once. A tick that comes late moves the
         // ramp on by the time that really passed, as Android does.
-        let tickAt = monotonicNow()
-        if let lastTickAt = context.lastTickAt {
-            let lateMs = Int(((tickAt - lastTickAt) * 1000).rounded()) - context.intervalMs
+        let tickAtMs = Int((monotonicNow() * 1000).rounded(.down))
+        if let lastTickAtMs = context.lastTickAtMs {
+            let lateMs = tickAtMs - lastTickAtMs - context.intervalMs
             if lateMs > 0 {
                 context.elapsedMs = min(context.durationMs, context.elapsedMs + lateMs)
             }
         }
-        context.lastTickAt = tickAt
+        context.lastTickAtMs = tickAtMs
 
         if context.elapsedMs >= 2000,
            standbyEngine.currentTime <= context.incomingStartTime + 0.2 {
@@ -1747,7 +1748,9 @@ final class IOSPlaybackOrchestrator {
     private func resumeCrossfadeRamp() {
         guard let context = crossfadeContext else { return }
         // The paused stretch is not fade time.
-        context.lastTickAt = nil
+        crossfadeMutationLock.lock()
+        context.lastTickAtMs = nil
+        crossfadeMutationLock.unlock()
         runCrossfadeRamp(context: context) { _ in }
     }
 
