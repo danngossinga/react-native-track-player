@@ -331,6 +331,19 @@ internal class AndroidPlaybackOrchestrator private constructor(
             notifySnapshotChanged()
             return
         }
+        // Djeeloo (2026-12-28, rename proof of app PR 495): a label-only change (title, artist,
+        // album, artwork) of the same tracks, as updateMetadataForTrack makes, plays nothing
+        // differently. As on iOS, where Track.updateMetadata edits the track in place, it only
+        // swaps the items and refreshes the media surface: an armed fade stays armed, the
+        // prepared next song stays prepared and a fade under way runs to its end. Before, the
+        // queue sync below cancelled the armed fade, reset the standby engine and prepared the
+        // next song again (parity matrix row XF-META-01).
+        if (sameTracks && queue.indices.all { index -> playsTheSame(queue[index], nextQueue[index]) }) {
+            queue = nextQueue
+            notifySnapshotChanged()
+            androidXfadeLog("queue relabel size=${queue.size} currentIndex=$currentIndex")
+            return
+        }
         val identityIndex = previousItem?.let { item -> nextQueue.indexOfFirst { it === item } } ?: -1
         val queueIdIndex = previousQueueId?.let { queueId ->
             nextQueue.indexOfFirst { it.track.queueId == queueId }
@@ -1334,7 +1347,21 @@ internal class AndroidPlaybackOrchestrator private constructor(
         item: TrackAudioItem
     ): Boolean = generation == queueGeneration &&
         preloadTargetIndex == index &&
-        queue.getOrNull(index) === item
+        queue.getOrNull(index)?.let { playsTheSame(it, item) } == true
+
+    /**
+     * Whether two queue items play the same sound: the same Track (so the same queue id, address,
+     * headers and user agent, which only its constructor sets) with the same address, media type
+     * and length. Labels and artwork may differ: a relabelled item replaces the old one without
+     * any playback work (see setQueue).
+     */
+    private fun playsTheSame(current: TrackAudioItem, next: TrackAudioItem): Boolean =
+        current === next || (
+            current.track === next.track &&
+                current.audioUrl == next.audioUrl &&
+                current.type == next.type &&
+                current.duration == next.duration
+            )
 
     private fun canPreload(index: Int): Boolean {
         val item = queue.getOrNull(index) ?: return false
