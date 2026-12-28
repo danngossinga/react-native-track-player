@@ -21,6 +21,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
@@ -983,6 +984,90 @@ class AndroidPlaybackOrchestratorCancellationTest {
         }
     }
 
+    // Djeeloo (2026-12-28, Android emulator): 8 s fades started 0.2 to 0.9 s late because the
+    // wait counted 100 ms slices, each a little longer than asked, and never read the song's
+    // position; the outgoing song ended before the fade. Here the song runs faster than the
+    // counted time (as it does when every slice overruns): the fade starts when the song reaches
+    // the asked position, as on iOS, not when 10 s of slices have been counted.
+    @Test
+    fun anArmedFadeStartsWhenTheSongReachesThePositionNotAfterTheCountedWait() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            delegate,
+            engineA,
+            engineB
+        )
+        try {
+            orchestrator.setQueue(testItems(2))
+            orchestrator.play()
+            runCurrent()
+            val startedAt = testScheduler.currentTime
+            engineA.positionSource = { (testScheduler.currentTime - startedAt) * 2 }
+
+            supervisorScope {
+                val armed = async(start = CoroutineStart.UNDISPATCHED) {
+                    orchestrator.crossFade(fadeDuration = 1_000.0, waitUntil = 10_000.0)
+                }
+                assertEquals(1, delegate.crossfadeEvents.count { it.state == "scheduled" })
+                advanceTimeBy(4_900L)
+                assertTrue(delegate.crossfadeEvents.none { it.state == "started" })
+                advanceTimeBy(300L)
+                // 10 000 ms of song after 5 000 ms counted: started, not 5 s later.
+                assertEquals(1, delegate.crossfadeEvents.count { it.state == "started" })
+                armed.await()
+            }
+        } finally {
+            orchestrator.release()
+        }
+    }
+
+    // Same row (XF-WAIT-01): a song that stalls 3 s during the wait (a rebuffer) must not have
+    // its fade start early, at the counted time; the fade starts once the song reaches the asked
+    // position, 3 s later, as on iOS.
+    @Test
+    fun anArmedFadeWaitsForAStalledSongToReachThePosition() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            delegate,
+            engineA,
+            engineB
+        )
+        try {
+            orchestrator.setQueue(testItems(2))
+            orchestrator.play()
+            runCurrent()
+            val startedAt = testScheduler.currentTime
+            engineA.positionSource = {
+                val played = testScheduler.currentTime - startedAt
+                when {
+                    played < 5_000L -> played
+                    played < 8_000L -> 5_000L
+                    else -> played - 3_000L
+                }
+            }
+
+            supervisorScope {
+                val armed = async(start = CoroutineStart.UNDISPATCHED) {
+                    orchestrator.crossFade(fadeDuration = 1_000.0, waitUntil = 10_000.0)
+                }
+                advanceTimeBy(12_900L)
+                // The old count started it at 10 000 ms, with the song at 7 000 ms.
+                assertTrue(delegate.crossfadeEvents.none { it.state == "started" })
+                advanceTimeBy(300L)
+                assertEquals(1, delegate.crossfadeEvents.count { it.state == "started" })
+                armed.await()
+            }
+        } finally {
+            orchestrator.release()
+        }
+    }
+
     private data class CrossfadeEvent(
         val state: String,
         val fromIndex: Int,
@@ -1067,8 +1152,11 @@ class AndroidPlaybackOrchestratorCancellationTest {
         var lastSeekTimeoutMs: Long? = null
             private set
 
+        /** A test sets it to make the position move on its own, as a playing song's does. */
+        var positionSource: (() -> Long)? = null
+
         override val positionMs: Long
-            get() = position
+            get() = positionSource?.invoke() ?: position
         override val durationMs: Long
             get() = preparedItem?.duration ?: 60_000L
         override val bufferedMs: Long
