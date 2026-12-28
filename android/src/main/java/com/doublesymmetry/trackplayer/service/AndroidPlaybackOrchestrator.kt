@@ -855,8 +855,6 @@ internal class AndroidPlaybackOrchestrator private constructor(
                     if (lateMs > 0L) elapsedMs = min(durationMs, elapsedMs + lateMs)
                 }
                 lastTickAtMs = tickAtMs
-                // Caught up to the end: finish in this tick, as iOS does, not one interval later.
-                if (elapsedMs >= durationMs) break
                 if (!playWhenReady) {
                     ensurePlaybackStillActiveForCrossfade(fromIndex, toIndex, "Crossfade was cancelled because playback is paused.")
                 }
@@ -891,6 +889,9 @@ internal class AndroidPlaybackOrchestrator private constructor(
                     }
                     break
                 }
+                // Caught up to the end: finish in this tick, after the guards above, as iOS does,
+                // not one interval later.
+                if (elapsedMs >= durationMs) break
                 val progress = min(1.0, elapsedMs.toDouble() / rampDurationMs.toDouble())
                 val angle = progress * PI / 2.0
                 val fromVolume = (outgoingStartVolume.toDouble() * cos(angle)).toFloat()
