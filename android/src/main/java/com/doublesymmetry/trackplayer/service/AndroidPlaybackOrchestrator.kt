@@ -96,6 +96,12 @@ internal class AndroidPlaybackOrchestrator private constructor(
      */
     var prepareTimeoutMs: () -> Long = { DEFAULT_PREPARE_TIMEOUT_MS }
 
+    /**
+     * A monotonic clock (ms) the fade ramp reads to catch up when its ticks run late (see the ramp
+     * loop in crossFade). Tests replace it: forTesting freezes it, so their ramps count ticks.
+     */
+    internal var monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L }
+
     /** How long playback may take in all to start after a play (ms), read at every wait like [prepareTimeoutMs]. */
     var playStartTimeoutMs: () -> Long = { DEFAULT_PLAY_START_TIMEOUT_MS }
 
@@ -836,8 +842,19 @@ internal class AndroidPlaybackOrchestrator private constructor(
             val incomingStartMs = incomingEngine.positionMs
             var elapsedMs = 0L
             var lastRunningEmitMs = -CROSSFADE_RUNNING_EVENT_INTERVAL_MS
+            // Djeeloo (2026-12-28, emulator): counting ticks alone, each a little longer than
+            // asked, stretched an 8 s ramp, so the outgoing song reached its end with its volume
+            // still at 0.14 and fell to 0 at once. A tick that comes late moves the ramp on by
+            // the time that really passed, as iOS now does.
+            var lastTickAtMs: Long? = null
             while (elapsedMs < durationMs) {
                 ensureCrossfadeRunActive(runId)
+                val tickAtMs = monotonicClockMs()
+                lastTickAtMs?.let { previous ->
+                    val lateMs = tickAtMs - previous - intervalMs
+                    if (lateMs > 0L) elapsedMs = min(durationMs, elapsedMs + lateMs)
+                }
+                lastTickAtMs = tickAtMs
                 if (!playWhenReady) {
                     ensurePlaybackStillActiveForCrossfade(fromIndex, toIndex, "Crossfade was cancelled because playback is paused.")
                 }
@@ -1526,7 +1543,10 @@ internal class AndroidPlaybackOrchestrator private constructor(
             delegate,
             engineA,
             engineB
-        )
+        ).also {
+            // Tests run on virtual time: a frozen clock keeps their ramps on counted ticks.
+            it.monotonicClockMs = { 0L }
+        }
 
         /** States where iOS's play waits for nothing (it resolves at once). */
         private val PLAY_ALREADY_UNDER_WAY = setOf(
