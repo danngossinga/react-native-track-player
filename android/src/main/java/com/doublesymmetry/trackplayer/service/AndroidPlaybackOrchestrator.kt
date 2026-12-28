@@ -798,7 +798,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
                 val startNowSignal = CompletableDeferred<Unit>()
                 scheduledCrossfadeStartNow = startNowSignal
                 try {
-                    delayChecked(waitDelayMs, runId, cancellation, startNowSignal)
+                    delayChecked(waitDelayMs, runId, cancellation, startNowSignal, untilPositionMs = waitUntil.toLong())
                 } finally {
                     if (scheduledCrossfadeStartNow === startNowSignal) scheduledCrossfadeStartNow = null
                 }
@@ -1437,16 +1437,27 @@ internal class AndroidPlaybackOrchestrator private constructor(
         }
     }
 
+    /**
+     * Waits [durationMs] in slices of at most 100 ms, or until the playing song reaches
+     * [untilPositionMs], whichever comes first. Djeeloo (2026-12-28, emulator): counting slices
+     * alone started 8 s fades 0.2 to 0.9 s late (each delay runs a little longer than asked), so
+     * the outgoing song ended before the fade and its volume fell at once. As on iOS (the
+     * scheduled start reads `currentTime` at each check), the song's position decides; the slice
+     * count stays as a bound for an engine whose position does not move.
+     */
     private suspend fun delayChecked(
         durationMs: Long,
         runId: Int,
         cancellation: CompletableDeferred<Unit>,
-        startNow: CompletableDeferred<Unit>? = null
+        startNow: CompletableDeferred<Unit>? = null,
+        untilPositionMs: Long? = null
     ) {
         var remaining = durationMs
         while (remaining > 0) {
             // A manual "next" asked for the armed fade to start right away.
             if (startNow?.isCompleted == true) return
+            val untilPosition = untilPositionMs?.let { it - activeEngine.positionMs }
+            if (untilPosition != null && untilPosition <= 0L) return
             ensureCrossfadeRunActive(runId)
             activeEngine.playerErrorMessage?.let { message ->
                 androidXfadeLog("crossfade wait interrupted by active engine error=$message")
@@ -1455,7 +1466,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
                     "crossfade_engine_error"
                 )
             }
-            val slice = min(remaining, 100L)
+            val slice = min(min(remaining, 100L), untilPosition ?: Long.MAX_VALUE)
             delayCrossfade(slice, runId, cancellation, startNow)
             remaining -= slice
         }
