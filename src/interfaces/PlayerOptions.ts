@@ -116,7 +116,9 @@ export interface PlayerOptions {
   autoUpdateMetadata?: boolean;
   /**
    * Indicates whether the player should automatically handle audio interruptions.
-   * Defaults to `false`.
+   * Defaults to `false`. When `false`, interruptions are only reported with `remote-duck`
+   * (iOS, and on Android both backends: the crossfade backend takes one audio focus for its two
+   * engines and reports its losses and returns, `CrossfadeAudioFocus.kt`); the app pauses.
    */
   autoHandleInterruptions?: boolean;
   /**
