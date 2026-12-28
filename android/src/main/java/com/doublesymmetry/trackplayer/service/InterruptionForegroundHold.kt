@@ -16,7 +16,8 @@ import com.doublesymmetry.kotlinaudio.models.AudioPlayerState
  * https://developer.android.com/about/versions/17/changes/bg-audio
  *
  * What it does:
- * - a short loss while the player means to play starts the hold. A loss while it is already
+ * - a short loss while the player means to play starts the hold, which ends [limitMs] after
+ *   that start at the latest, whatever comes next (another loss, the focus back and its grace). A loss while it is already
  *   paused starts nothing: the hold keeps a foreground the player had, it never starts one;
  * - while it lasts, [interruptionKeepsForeground] keeps the paused player in the foreground;
  * - a real play (the rising edge of play-when-ready: the resume, or the fan's play), a stop, a
@@ -35,6 +36,8 @@ import com.doublesymmetry.kotlinaudio.models.AudioPlayerState
 internal class InterruptionForegroundHold(
     private val limitMs: () -> Long,
     private val resumeGraceMs: () -> Long,
+    /** A monotonic clock in milliseconds (SystemClock.elapsedRealtime on the phone). */
+    private val nowMs: () -> Long,
     private val scheduler: Scheduler,
     private val ended: () -> Unit
 ) {
@@ -47,6 +50,8 @@ internal class InterruptionForegroundHold(
     var active = false
         private set
     private var lastPlayWhenReady = false
+    /** When the hold must end at the latest: its start plus [limitMs], kept through the call. */
+    private var deadlineMs = 0L
 
     /**
      * A `remote-duck` report. [playing]: whether the player meant to play when it came. A short
@@ -58,8 +63,10 @@ internal class InterruptionForegroundHold(
             permanent -> end()
             paused -> if (playing || active) start(playing)
             active -> {
+                // The grace never carries the hold past its limit (Greptile, PR 36).
+                val leftMs = deadlineMs - nowMs()
                 scheduler.cancel()
-                scheduler.schedule(maxOf(MIN_RESUME_GRACE_MS, resumeGraceMs())) { end() }
+                scheduler.schedule(minOf(maxOf(MIN_RESUME_GRACE_MS, resumeGraceMs()), maxOf(0L, leftMs))) { end() }
             }
         }
     }
@@ -85,9 +92,12 @@ internal class InterruptionForegroundHold(
 
     private fun start(playing: Boolean) {
         scheduler.cancel()
+        // A loss reported again during a hold (a second call, a "may duck" loss turned short) keeps
+        // the first deadline: the whole hold stays within [limitMs] (Greptile, PR 36).
+        if (!active) deadlineMs = nowMs() + limitMs()
         active = true
         if (playing) lastPlayWhenReady = true
-        scheduler.schedule(limitMs()) { end() }
+        scheduler.schedule(maxOf(0L, deadlineMs - nowMs())) { end() }
     }
 
     companion object {

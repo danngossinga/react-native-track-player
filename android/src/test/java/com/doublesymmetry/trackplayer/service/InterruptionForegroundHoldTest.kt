@@ -31,7 +31,8 @@ class InterruptionForegroundHoldTest {
     private var ends = 0
     private var limit = 600_000L
     private var grace = 5_000L
-    private val hold = InterruptionForegroundHold({ limit }, { grace }, scheduler) { ends++ }
+    private var now = 0L
+    private val hold = InterruptionForegroundHold({ limit }, { grace }, { now }, scheduler) { ends++ }
 
     /** A call while playing, then the library's pause. */
     private fun callWhilePlaying() {
@@ -98,14 +99,24 @@ class InterruptionForegroundHoldTest {
     }
 
     @Test
-    fun aNewLossDuringTheGraceHoldsAgainWithTheFullLimit() {
+    fun aNewLossDuringTheHoldKeepsItButNotPastItsFirstDeadline() {
         callWhilePlaying()
+        now = 200_000L
         hold.onRemoteDuck(paused = false, permanent = false, playing = false)
-        // The player is still paused (no resume yet), but the hold carries on.
+        // The player is still paused (no resume yet), but the hold carries on, to the same deadline.
         hold.onRemoteDuck(paused = true, permanent = false, playing = false)
         assertTrue(hold.active)
-        assertEquals(600_000L, scheduler.delayMs)
+        assertEquals(400_000L, scheduler.delayMs)
         assertEquals(0, ends)
+    }
+
+    @Test
+    fun theGraceNeverCarriesTheHoldPastItsLimit() {
+        limit = 1_000L
+        callWhilePlaying()
+        now = 900L
+        hold.onRemoteDuck(paused = false, permanent = false, playing = false)
+        assertEquals(100L, scheduler.delayMs)
     }
 
     @Test

@@ -120,6 +120,7 @@ class MusicService : HeadlessJsTaskService() {
         InterruptionForegroundHold(
             limitMs = { interruptionForegroundHoldLimit.milliseconds },
             resumeGraceMs = { stopForegroundGracePeriod.toLong() * 1000L },
+            nowMs = { SystemClock.elapsedRealtime() },
             scheduler = object : InterruptionForegroundHold.Scheduler {
                 private var pending: Runnable? = null
                 override fun schedule(delayMs: Long, task: () -> Unit) {
