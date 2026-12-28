@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
 import android.support.v4.media.RatingCompat
 import androidx.annotation.MainThread
@@ -117,6 +118,7 @@ class MusicService : HeadlessJsTaskService() {
                 getSystemService(Context.AUDIO_SERVICE) as AudioManager,
                 orchestratorAudioContentType
             ),
+            systemDucks = CrossfadeAudioFocus.systemDucks(Build.VERSION.SDK_INT, orchestratorAudioContentType),
             report = { paused, permanent ->
                 androidXfadeLog("audio_focus change paused=$paused permanent=$permanent")
                 emit(MusicEvents.BUTTON_DUCK, Bundle().apply {
@@ -132,10 +134,35 @@ class MusicService : HeadlessJsTaskService() {
      * Brings the crossfade backend's audio focus in line with [orchestrator] (CrossfadeAudioFocus
      * acts on the rising edge of "means to play"). Called after every authoritative snapshot and
      * when a crossfade backend becomes the active one (its activation publishes no snapshot).
-     * After the surface publish, so the foreground service runs before the request (apps that
-     * target Android 15 may be refused focus from the background; to be checked on a phone).
+     * Runs on the next main-loop turn, after the surface's own posted publish: an app that targets
+     * Android 15 must be the top app or run a foreground service to get the focus, and a resume from
+     * the notification after a pause (which left the foreground) starts the foreground service only
+     * in that publish (Codex and Greptile review, PR 31). Several calls in one turn run once, on
+     * the latest orchestrator, whose state is read when it runs.
      */
     private fun syncCrossfadeAudioFocus(orchestrator: AndroidPlaybackOrchestrator) {
+        if (orchestratorHandlesAudioFocus) return
+        focusSyncTarget = orchestrator
+        if (focusSyncPosted) return
+        focusSyncPosted = true
+        focusSyncHandler.post {
+            focusSyncPosted = false
+            val target = focusSyncTarget ?: return@post
+            focusSyncTarget = null
+            if (!focusSyncClosed) syncCrossfadeAudioFocusNow(target)
+        }
+    }
+    private val focusSyncHandler by lazy { Handler(Looper.getMainLooper()) }
+    private var focusSyncPosted = false
+    private var focusSyncTarget: AndroidPlaybackOrchestrator? = null
+    /** Set by onDestroy: a sync still posted does nothing. */
+    private var focusSyncClosed = false
+    /** Gives the crossfade focus back now, and drops a sync still posted (it would ask again). */
+    private fun stopCrossfadeAudioFocus() {
+        focusSyncTarget = null
+        if (crossfadeAudioFocusLazy.isInitialized()) crossfadeAudioFocus.stopped()
+    }
+    private fun syncCrossfadeAudioFocusNow(orchestrator: AndroidPlaybackOrchestrator) {
         if (orchestratorHandlesAudioFocus) return
         val releasing = orchestrator.playbackState in FOCUS_RELEASING_STATES
         if (!crossfadeAudioFocusLazy.isInitialized() && (releasing || !orchestrator.playWhenReady)) return
@@ -632,7 +659,7 @@ class MusicService : HeadlessJsTaskService() {
                         // Handing over to another backend: give the focus back first, or the new
                         // player's own request would reach us as a loss for good and pause the
                         // music. A rollback takes it again (resumeControlSurface's sync).
-                        if (crossfadeAudioFocusLazy.isInitialized()) crossfadeAudioFocus.stopped()
+                        stopCrossfadeAudioFocus()
                     },
                     resumeControlSurface = { admitAndPublishSurface("backend-rollback") },
                     activateControlSurface = ::publishInitialSurface,
@@ -649,7 +676,7 @@ class MusicService : HeadlessJsTaskService() {
                     onDisposed = { disposed ->
                         surface.release()
                         // The crossfade backend goes: its audio focus goes with it.
-                        if (crossfadeAudioFocusLazy.isInitialized()) crossfadeAudioFocus.stopped()
+                        stopCrossfadeAudioFocus()
                         if (playbackOrchestrator === disposed && playbackOrchestratorIdentity === identity) {
                             playbackOrchestrator = null
                             playbackOrchestratorIdentity = null
@@ -1845,7 +1872,8 @@ class MusicService : HeadlessJsTaskService() {
         allPlayers().forEach { it.destroy() }
         playbackOrchestrator?.release()
         playbackOrchestrator = null
-        if (crossfadeAudioFocusLazy.isInitialized()) crossfadeAudioFocus.stopped()
+        focusSyncClosed = true
+        stopCrossfadeAudioFocus()
 
         progressUpdateJob?.cancel()
         stallSampling?.cancel()
@@ -1896,9 +1924,13 @@ class MusicService : HeadlessJsTaskService() {
         const val CROSSFADE_KEY = "crossfade"
         const val IS_FOCUS_LOSS_PERMANENT_KEY = "permanent"
         const val IS_PAUSED_KEY = "paused"
-        /** States after which the crossfade backend gives its audio focus back (a pause keeps it). */
+        /**
+         * States after which the crossfade backend gives its audio focus back (a pause keeps it).
+         * Not ERROR: a fade whose incoming song fails sets it while the outgoing song still plays,
+         * so the focus is kept, as across a pause, until playback stops (Codex review, PR 31).
+         */
         private val FOCUS_RELEASING_STATES = setOf(
-            AudioPlayerState.STOPPED, AudioPlayerState.ENDED, AudioPlayerState.IDLE, AudioPlayerState.ERROR
+            AudioPlayerState.STOPPED, AudioPlayerState.ENDED, AudioPlayerState.IDLE
         )
 
         const val DEFAULT_JUMP_INTERVAL = 15.0

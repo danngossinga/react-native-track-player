@@ -22,8 +22,10 @@ import android.media.AudioManager
  * - a short loss (call, alarm) reports `paused` (the library pauses), its end reports `paused:
  *   false` (the library may resume); a loss for good (another music app) reports `paused` and
  *   `permanent`, and gives the focus back;
- * - a "may duck" loss (a navigation prompt) reports nothing: the request lets the system lower our
- *   volume by itself (Android 8+ automatic ducking), as iOS mixes such short sounds.
+ * - a "may duck" loss (a navigation prompt) reports nothing when the system lowers our volume by
+ *   itself (Android 8+ automatic ducking), as iOS mixes such short sounds. Where it does not
+ *   (Android 7, or speech content, which Android never ducks), it is a short loss: paused, then
+ *   may resume, so two voices never play at full volume (Codex review, PR 31).
  * A refused request reports a loss for good: the system is busy (a call), so JS pauses (the engines
  * have already started; they play until that pause arrives).
  * [interrupted] follows whether the audio is held by someone else, for the stall watchdog: set by
@@ -37,7 +39,9 @@ import android.media.AudioManager
 internal class CrossfadeAudioFocus(
     private val port: Port,
     private val report: (paused: Boolean, permanent: Boolean) -> Unit,
-    private val interrupted: (Boolean) -> Unit
+    private val interrupted: (Boolean) -> Unit,
+    /** Whether the system lowers our volume itself on a "may duck" loss ([systemDucks]). */
+    private val systemDucks: Boolean = true
 ) {
     /** Asks and gives back the focus; `onChange` receives AudioManager's focus changes. */
     interface Port {
@@ -107,6 +111,12 @@ internal class CrossfadeAudioFocus(
                 interrupted(true)
                 report(true, true)
             }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                if (systemDucks) return
+                lostForAWhile = true
+                interrupted(true)
+                report(true, false)
+            }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 lostForAWhile = true
                 interrupted(true)
@@ -118,10 +128,20 @@ internal class CrossfadeAudioFocus(
                 interrupted(false)
                 report(false, false)
             }
-            // AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK: the system lowers our volume itself (Android 8+;
-            // Android 7 keeps the volume, a known gap with the standard player, which ducks itself).
             else -> Unit
         }
+    }
+
+    companion object {
+        /** ExoPlayer's C.AUDIO_CONTENT_TYPE_SPEECH (equal to AudioAttributes.CONTENT_TYPE_SPEECH). */
+        private const val CONTENT_TYPE_SPEECH = 1
+
+        /**
+         * Whether Android lowers the volume itself on a "may duck" loss: Android 8+ (API 26), and
+         * not for speech, which it never ducks
+         * (https://developer.android.com/media/optimize/audio-focus#automatic-ducking).
+         */
+        fun systemDucks(sdkInt: Int, contentType: Int): Boolean = sdkInt >= 26 && contentType != CONTENT_TYPE_SPEECH
     }
 
     /** AudioManager behind [Port]; Android 8+ uses a request object, older phones the stream call. */

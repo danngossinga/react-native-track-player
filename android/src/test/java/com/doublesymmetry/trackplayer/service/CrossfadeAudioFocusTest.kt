@@ -29,8 +29,8 @@ class CrossfadeAudioFocusTest {
 
     private val reports = mutableListOf<Pair<Boolean, Boolean>>()
     private var interrupted = false
-    private fun focus(port: FakePort) =
-        CrossfadeAudioFocus(port, { paused, permanent -> reports += paused to permanent }, { interrupted = it })
+    private fun focus(port: FakePort, systemDucks: Boolean = true) =
+        CrossfadeAudioFocus(port, { paused, permanent -> reports += paused to permanent }, { interrupted = it }, systemDucks)
 
     @Test
     fun asksOnceWhenThePlayerStartsToPlay() {
@@ -157,7 +157,7 @@ class CrossfadeAudioFocusTest {
         val port = FakePort()
         val focus = focus(port)
         focus.onPlayback(true, false)
-        // ENDED (or a fade error) keeps playWhenReady true: no new request in the same snapshot.
+        // ENDED keeps playWhenReady true: no new request in the same snapshot.
         focus.onPlayback(true, true)
         focus.onPlayback(true, true)
         assertEquals(1, port.requests)
@@ -216,5 +216,24 @@ class CrossfadeAudioFocusTest {
         focus.onPlayback(true, false)
         assertEquals(2, port.requests)
         assertTrue(focus.held)
+    }
+
+    @Test
+    fun aMayDuckLossPausesWhereTheSystemDoesNotDuck() {
+        val port = FakePort()
+        val focus = focus(port, systemDucks = false)
+        focus.onPlayback(true, false)
+        port.onChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
+        assertTrue(interrupted)
+        port.onChange(AudioManager.AUDIOFOCUS_GAIN)
+        assertEquals(listOf(true to false, false to false), reports)
+        assertFalse(interrupted)
+    }
+
+    @Test
+    fun theSystemDucksOnAndroid8AndLaterExceptSpeech() {
+        assertTrue(CrossfadeAudioFocus.systemDucks(26, 2))
+        assertFalse(CrossfadeAudioFocus.systemDucks(25, 2))
+        assertFalse(CrossfadeAudioFocus.systemDucks(34, 1))
     }
 }
