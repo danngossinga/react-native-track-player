@@ -325,8 +325,6 @@ internal class AndroidPlaybackOrchestrator private constructor(
         val previousQueueId = previousItem?.track?.queueId
         val oldPositionMs = positionMs
         val nextQueue = items.toList()
-        val queueChanged = queue.size != nextQueue.size ||
-            queue.indices.any { index -> queue[index] !== nextQueue[index] }
         // As on iOS, where a metadata update edits the track in place and an unchanged queue returns
         // at once: the same tracks in the same order do not cancel a start being waited for. (A
         // queue set from JS has new track objects, so it is a new queue, as on iOS.)
@@ -335,6 +333,21 @@ internal class AndroidPlaybackOrchestrator private constructor(
         if (sameTracks && (playStart != null || incomingStart != null)) {
             queue = nextQueue
             notifySnapshotChanged()
+            return
+        }
+        // Djeeloo (2026-12-28, rename proof of app PR 495): a change of metadata alone (title,
+        // artist, album, artwork, length) of the same tracks, as updateMetadataForTrack makes,
+        // plays nothing differently. As on iOS, where Track.updateMetadata edits the track in
+        // place, it only swaps the items and refreshes the media surface: an armed fade stays
+        // armed, the prepared next song stays prepared and a fade under way runs to its end. The
+        // length is read from the queue when it is used, as iOS reads it. Before, the queue sync
+        // below cancelled the armed fade, reset the standby engine and prepared the next song
+        // again (parity matrix row XF-META-01). An unchanged queue also returns here, as on iOS,
+        // so everything below handles a queue that really changed.
+        if (sameTracks && queue.indices.all { index -> playsTheSame(queue[index], nextQueue[index]) }) {
+            queue = nextQueue
+            notifySnapshotChanged()
+            androidXfadeLog("queue relabel size=${queue.size} currentIndex=$currentIndex")
             return
         }
         val identityIndex = previousItem?.let { item -> nextQueue.indexOfFirst { it === item } } ?: -1
@@ -347,11 +360,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
             queueIdIndex >= 0 -> queueIdIndex
             else -> -1
         }
-        val invalidatedQueueJobs = if (queueChanged) {
-            listOfNotNull(preloadJob, standbyMaintenanceJob).distinct()
-        } else {
-            emptyList()
-        }
+        val invalidatedQueueJobs = listOfNotNull(preloadJob, standbyMaintenanceJob).distinct()
 
         val wasCrossfading = activeCrossfadeCancellation != null
         val invalidated = operationController.invalidate("queue")
@@ -364,15 +373,13 @@ internal class AndroidPlaybackOrchestrator private constructor(
             cancelCrossfade("queue", promoteIncoming = true)
         }
 
-        if (queueChanged) {
-            queueGeneration += 1
-            preloadJob?.cancel()
-            preloadJob = null
-            standbyMaintenanceJob?.cancel()
-            standbyMaintenanceJob = null
-            preloadTargetIndex = null
-            standbyEngine.reset()
-        }
+        queueGeneration += 1
+        preloadJob?.cancel()
+        preloadJob = null
+        standbyMaintenanceJob?.cancel()
+        standbyMaintenanceJob = null
+        preloadTargetIndex = null
+        standbyEngine.reset()
 
         queue = nextQueue
         if (previousItem != null && retainedIndex < 0) {
@@ -396,10 +403,9 @@ internal class AndroidPlaybackOrchestrator private constructor(
             pauseCancelledStart()
         } else if (standbyOnlyInterrupted && !wasCrossfading) {
             // As on iOS: only the standby engine loses the song it was loading, and a preload the
-            // preparation cancelled gives its state back. Unlike iOS, an unchanged queue still
-            // drops the preparation: the caller gets 'cancelled' and must prepare the fade again.
+            // preparation cancelled gives its state back.
             standbyEngine.reset()
-            if (queueChanged && state == AndroidPlaybackOrchestratorState.PRELOADING_NEXT) {
+            if (state == AndroidPlaybackOrchestratorState.PRELOADING_NEXT) {
                 setState(
                     if (playWhenReady) AndroidPlaybackOrchestratorState.PLAYING_SINGLE
                     else AndroidPlaybackOrchestratorState.PAUSED
@@ -412,7 +418,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
             activeEngine.reset()
             standbyEngine.reset()
             setState(AndroidPlaybackOrchestratorState.STOPPED)
-        } else if (queueChanged && state == AndroidPlaybackOrchestratorState.PRELOADING_NEXT) {
+        } else if (state == AndroidPlaybackOrchestratorState.PRELOADING_NEXT) {
             setState(
                 if (playWhenReady) AndroidPlaybackOrchestratorState.PLAYING_SINGLE
                 else AndroidPlaybackOrchestratorState.PAUSED
@@ -420,9 +426,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
         } else {
             notifySnapshotChanged()
         }
-        if (queueChanged) {
-            recoverStandbyAfterQueueChange(invalidatedQueueJobs)
-        }
+        recoverStandbyAfterQueueChange(invalidatedQueueJobs)
         androidXfadeLog("queue sync size=${queue.size} currentIndex=$currentIndex")
     }
 
@@ -804,7 +808,14 @@ internal class AndroidPlaybackOrchestrator private constructor(
                 val startNowSignal = CompletableDeferred<Unit>()
                 scheduledCrossfadeStartNow = startNowSignal
                 try {
-                    delayChecked(waitDelayMs, runId, cancellation, startNowSignal)
+                    delayChecked(
+                        waitDelayMs,
+                        runId,
+                        cancellation,
+                        startNowSignal,
+                        untilPositionMs = waitUntil.toLong(),
+                        fromIndex = fromIndex
+                    )
                 } finally {
                     if (scheduledCrossfadeStartNow === startNowSignal) scheduledCrossfadeStartNow = null
                 }
@@ -1358,7 +1369,22 @@ internal class AndroidPlaybackOrchestrator private constructor(
         item: TrackAudioItem
     ): Boolean = generation == queueGeneration &&
         preloadTargetIndex == index &&
-        queue.getOrNull(index) === item
+        queue.getOrNull(index)?.let { playsTheSame(it, item) } == true
+
+    /**
+     * Whether two queue items play the same sound: the same Track (so the same queue id, headers
+     * and user agent, which only its constructor sets) with the same address and media type.
+     * Labels, artwork and length may differ: such an item replaces the old one without any
+     * playback work (see setQueue). An update that changes the app's `id` changes the engines'
+     * track key (AndroidCrossfadeEngine.trackKeyFor): they then load that song again when they
+     * next need it, not at once.
+     */
+    private fun playsTheSame(current: TrackAudioItem, next: TrackAudioItem): Boolean =
+        current === next || (
+            current.track === next.track &&
+                current.audioUrl == next.audioUrl &&
+                current.type == next.type
+            )
 
     private fun canPreload(index: Int): Boolean {
         val item = queue.getOrNull(index) ?: return false
@@ -1461,16 +1487,33 @@ internal class AndroidPlaybackOrchestrator private constructor(
         }
     }
 
+    /**
+     * Waits until the playing song reaches [untilPositionMs], reading its position at each check
+     * (every 20 to 100 ms), as iOS reads `currentTime` before it starts a scheduled fade. Djeeloo
+     * (2026-12-28, emulator): counting 100 ms slices instead started 8 s fades 0.2 to 0.9 s late
+     * (each delay runs a little longer than asked), so the outgoing song ended before the fade
+     * and its volume fell at once; and a song that stalls or plays slower made the count start the
+     * fade early (parity row XF-WAIT-01). A song that stalls therefore waits as long as it stalls.
+     * Should another song start playing during the wait (a natural advance does not cancel an
+     * armed fade), its position says nothing about this fade: the wait then falls back to the
+     * [durationMs] count, as before.
+     */
     private suspend fun delayChecked(
         durationMs: Long,
         runId: Int,
         cancellation: CompletableDeferred<Unit>,
-        startNow: CompletableDeferred<Unit>? = null
+        startNow: CompletableDeferred<Unit>,
+        untilPositionMs: Long,
+        fromIndex: Int
     ) {
-        var remaining = durationMs
-        while (remaining > 0) {
+        var counted = 0L
+        while (true) {
             // A manual "next" asked for the armed fade to start right away.
-            if (startNow?.isCompleted == true) return
+            if (startNow.isCompleted) return
+            val onTheSong = currentIndex == fromIndex
+            val leftMs = untilPositionMs - activeEngine.positionMs
+            if (onTheSong && leftMs <= 0L) break
+            if (!onTheSong && counted >= durationMs) break
             ensureCrossfadeRunActive(runId)
             activeEngine.playerErrorMessage?.let { message ->
                 androidXfadeLog("crossfade wait interrupted by active engine error=$message")
@@ -1479,10 +1522,18 @@ internal class AndroidPlaybackOrchestrator private constructor(
                     "crossfade_engine_error"
                 )
             }
-            val slice = min(remaining, 100L)
+            val slice = if (onTheSong) {
+                leftMs.coerceIn(WAIT_CHECK_MIN_MS, WAIT_CHECK_MAX_MS)
+            } else {
+                min(durationMs - counted, WAIT_CHECK_MAX_MS)
+            }
             delayCrossfade(slice, runId, cancellation, startNow)
-            remaining -= slice
+            counted += slice
         }
+        androidXfadeLog(
+            "crossfade wait over position=${activeEngine.positionMs} asked=$untilPositionMs " +
+                "counted=$counted computed=$durationMs"
+        )
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -1535,6 +1586,13 @@ internal class AndroidPlaybackOrchestrator private constructor(
     }
 
     internal companion object {
+        /**
+         * How often an armed fade reads the song's position while it waits: at most every 100 ms
+         * (the old slice), and no closer than 20 ms near the target, so a position stuck just
+         * short of it does not wake the loop every millisecond (iOS checks every 50-250 ms).
+         */
+        private const val WAIT_CHECK_MIN_MS = 20L
+        private const val WAIT_CHECK_MAX_MS = 100L
         /** The states from which the next song may be preloaded (crossfades excluded). */
         private val PRELOAD_STATES = setOf(
             AndroidPlaybackOrchestratorState.PLAYING_SINGLE,

@@ -80,7 +80,8 @@ class PlayWhenReadyWiringTest {
         override val playbackState get() = state
         override val currentVolume get() = volume
         override val playerErrorMessage: String? = null
-        override fun isPreparedFor(item: TrackAudioItem) = preparedItem === item
+        // By address, as the real engine compares its track key (the app's id, else the address).
+        override fun isPreparedFor(item: TrackAudioItem) = preparedItem?.audioUrl == item.audioUrl
         override suspend fun prepare(item: TrackAudioItem, positionMs: Long, timeoutMs: Long, ticket: PlaybackOperationTicket?) {
             ticket?.ensureActive()
             preparedItem = item

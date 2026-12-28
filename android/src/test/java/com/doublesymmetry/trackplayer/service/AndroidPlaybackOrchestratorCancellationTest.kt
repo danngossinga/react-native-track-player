@@ -4,6 +4,7 @@ import com.doublesymmetry.kotlinaudio.models.AudioPlayerState
 import com.doublesymmetry.kotlinaudio.models.MediaType
 import com.doublesymmetry.trackplayer.model.Track
 import com.doublesymmetry.trackplayer.model.TrackAudioItem
+import com.doublesymmetry.trackplayer.model.TrackQueueIds
 import com.doublesymmetry.trackplayer.module.completePlaybackCommand
 import com.doublesymmetry.trackplayer.utils.RejectionException
 import com.google.android.exoplayer2.Player
@@ -20,6 +21,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
@@ -133,6 +135,49 @@ class AndroidPlaybackOrchestratorCancellationTest {
             assertEquals(snapshot, delegate.snapshots.last())
         } finally {
             orchestrator.release()
+        }
+    }
+
+    // Djeeloo DJE-313 (2026-12-28): when the playing song comes back as another object, the
+    // queue sync finds it again by its queue id. Ids taken from the clock were shared by a whole
+    // album made in the same millisecond, the match was refused and the song stopped. (A change
+    // of metadata alone keeps the same Track and takes a short path that needs no id: see
+    // relabellingKeepsAnArmedFadeAndThePreparedSong.)
+    @Test
+    fun replacingThePlayingItemKeepsItPlayingOnlyWhenQueueIdsAreUnique() = runTest {
+        for (unique in listOf(true, false)) {
+            val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+                backgroundScope,
+                RecordingOrchestratorDelegate(),
+                FakeCrossfadeEngine("engineA"),
+                FakeCrossfadeEngine("engineB")
+            )
+            try {
+                val items = testItems(3)
+                items.forEach { it.track.setQueueId(if (unique) TrackQueueIds.next() else 42L) }
+                orchestrator.setQueue(items)
+                orchestrator.play()
+                orchestrator.skip(1)
+
+                // Another Track object with the same queue id: the full queue sync runs and
+                // finds the playing song by that id.
+                val sameId = allocateTrack().also { it.setQueueId(items[1].track.queueId) }
+                val renamed = items[1].copy(track = sameId, title = "Renamed")
+                orchestrator.setQueue(listOf(items[0], renamed, items[2]))
+
+                val snapshot = orchestrator.snapshot()
+                if (unique) {
+                    assertEquals(1, snapshot.currentIndex)
+                    assertTrue(snapshot.currentItem === renamed)
+                    assertTrue(snapshot.playWhenReady)
+                } else {
+                    // The old shared id: the song was stopped (the bug this test keeps away).
+                    assertEquals(-1, snapshot.currentIndex)
+                    assertFalse(snapshot.playWhenReady)
+                }
+            } finally {
+                orchestrator.release()
+            }
         }
     }
 
@@ -848,6 +893,181 @@ class AndroidPlaybackOrchestratorCancellationTest {
         }
     }
 
+    // Djeeloo (2026-12-28, rename proof of app PR 495, parity row XF-META-01): on Android every
+    // updateMetadataForTrack cancelled the armed fade, reset the standby engine and prepared the
+    // next song again; iOS leaves both alone. A change of labels alone now swaps the items only.
+    @Test
+    fun relabellingKeepsAnArmedFadeAndThePreparedSong() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            delegate,
+            engineA,
+            engineB
+        )
+        try {
+            val items = testItems(2)
+            orchestrator.setQueue(items)
+            orchestrator.play()
+            runCurrent()
+
+            supervisorScope {
+                val armed = async(start = CoroutineStart.UNDISPATCHED) {
+                    orchestrator.crossFade(fadeDuration = 1_000.0, waitUntil = 50_000.0)
+                }
+                runCurrent()
+                assertEquals(1, delegate.crossfadeEvents.count { it.state == "scheduled" })
+                val preparesBefore = engineA.prepareCalls + engineB.prepareCalls
+
+                // The playing song, then the next one, renamed.
+                val playingRenamed = items[0].copy(title = "Playing renamed")
+                orchestrator.setQueue(listOf(playingRenamed, items[1]))
+                val nextRenamed = items[1].copy(title = "Next renamed")
+                orchestrator.setQueue(listOf(playingRenamed, nextRenamed))
+                runCurrent()
+
+                assertTrue(delegate.crossfadeEvents.none { it.state == "cancelled" })
+                assertEquals(preparesBefore, engineA.prepareCalls + engineB.prepareCalls)
+                val snapshot = orchestrator.snapshot()
+                assertEquals(0, snapshot.currentIndex)
+                assertTrue(snapshot.currentItem === playingRenamed)
+                assertTrue(snapshot.playWhenReady)
+                assertTrue(delegate.activeTrackChanges.none { it.index == null })
+                // The next song is still the one loaded for the fade.
+                assertTrue(engineA.isPreparedFor(nextRenamed) || engineB.isPreparedFor(nextRenamed))
+                // Still armed: there is a waiting fade to cancel.
+                assertTrue(orchestrator.cancelScheduledCrossfade())
+                runCatching { armed.await() }
+            }
+        } finally {
+            orchestrator.release()
+        }
+    }
+
+    // Same row: iOS lets a fade under way finish when a song is renamed; the old Android sync
+    // promoted the incoming song at once, cutting the fade short.
+    @Test
+    fun relabellingDuringAFadeLetsItFinish() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            delegate,
+            engineA,
+            engineB
+        )
+        try {
+            val items = testItems(2)
+            orchestrator.setQueue(items)
+            orchestrator.play()
+            runCurrent()
+
+            supervisorScope {
+                val running = async(start = CoroutineStart.UNDISPATCHED) {
+                    orchestrator.crossFade(fadeDuration = 1_000.0, waitUntil = 0.0)
+                }
+                runCurrent()
+                assertEquals(1, delegate.crossfadeEvents.count { it.state == "started" })
+
+                orchestrator.setQueue(listOf(items[0], items[1].copy(title = "Incoming renamed")))
+                running.await()
+
+                assertTrue(delegate.crossfadeEvents.none { it.state == "cancelled" })
+                assertEquals(1, delegate.crossfadeEvents.count { it.state == "completed" })
+                assertEquals(1, orchestrator.snapshot().currentIndex)
+            }
+        } finally {
+            orchestrator.release()
+        }
+    }
+
+    // Djeeloo (2026-12-28, Android emulator): 8 s fades started 0.2 to 0.9 s late because the
+    // wait counted 100 ms slices, each a little longer than asked, and never read the song's
+    // position; the outgoing song ended before the fade. Here the song runs faster than the
+    // counted time (as it does when every slice overruns): the fade starts when the song reaches
+    // the asked position, as on iOS, not when 10 s of slices have been counted.
+    @Test
+    fun anArmedFadeStartsWhenTheSongReachesThePositionNotAfterTheCountedWait() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            delegate,
+            engineA,
+            engineB
+        )
+        try {
+            orchestrator.setQueue(testItems(2))
+            orchestrator.play()
+            runCurrent()
+            val startedAt = testScheduler.currentTime
+            engineA.positionSource = { (testScheduler.currentTime - startedAt) * 2 }
+
+            supervisorScope {
+                val armed = async(start = CoroutineStart.UNDISPATCHED) {
+                    orchestrator.crossFade(fadeDuration = 1_000.0, waitUntil = 10_000.0)
+                }
+                assertEquals(1, delegate.crossfadeEvents.count { it.state == "scheduled" })
+                advanceTimeBy(4_900L)
+                assertTrue(delegate.crossfadeEvents.none { it.state == "started" })
+                advanceTimeBy(300L)
+                // 10 000 ms of song after 5 000 ms counted: started, not 5 s later.
+                assertEquals(1, delegate.crossfadeEvents.count { it.state == "started" })
+                armed.await()
+            }
+        } finally {
+            orchestrator.release()
+        }
+    }
+
+    // Same row (XF-WAIT-01): a song that stalls 3 s during the wait (a rebuffer) must not have
+    // its fade start early, at the counted time; the fade starts once the song reaches the asked
+    // position, 3 s later, as on iOS.
+    @Test
+    fun anArmedFadeWaitsForAStalledSongToReachThePosition() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            delegate,
+            engineA,
+            engineB
+        )
+        try {
+            orchestrator.setQueue(testItems(2))
+            orchestrator.play()
+            runCurrent()
+            val startedAt = testScheduler.currentTime
+            engineA.positionSource = {
+                val played = testScheduler.currentTime - startedAt
+                when {
+                    played < 5_000L -> played
+                    played < 8_000L -> 5_000L
+                    else -> played - 3_000L
+                }
+            }
+
+            supervisorScope {
+                val armed = async(start = CoroutineStart.UNDISPATCHED) {
+                    orchestrator.crossFade(fadeDuration = 1_000.0, waitUntil = 10_000.0)
+                }
+                advanceTimeBy(12_900L)
+                // The old count started it at 10 000 ms, with the song at 7 000 ms.
+                assertTrue(delegate.crossfadeEvents.none { it.state == "started" })
+                advanceTimeBy(300L)
+                assertEquals(1, delegate.crossfadeEvents.count { it.state == "started" })
+                armed.await()
+            }
+        } finally {
+            orchestrator.release()
+        }
+    }
+
     // Djeeloo (2026-12-28, emulator): the ramp counted its ticks, each a little longer than asked,
     // so an 8 s ramp took longer than 8 s and the outgoing song ended before it, its volume
     // falling from 0.14 to 0 at once. Here every tick comes late by its own length (the clock
@@ -1005,8 +1225,11 @@ class AndroidPlaybackOrchestratorCancellationTest {
         var lastSeekTimeoutMs: Long? = null
             private set
 
+        /** A test sets it to make the position move on its own, as a playing song's does. */
+        var positionSource: (() -> Long)? = null
+
         override val positionMs: Long
-            get() = position
+            get() = positionSource?.invoke() ?: position
         override val durationMs: Long
             get() = preparedItem?.duration ?: 60_000L
         override val bufferedMs: Long
@@ -1020,7 +1243,9 @@ class AndroidPlaybackOrchestratorCancellationTest {
         /** A test sets it to act as an ExoPlayer that failed; a new prepare clears it. */
         override var playerErrorMessage: String? = null
 
-        override fun isPreparedFor(item: TrackAudioItem): Boolean = preparedItem === item
+        // By address, as the real engine compares its track key (the app's id, else the address):
+        // a relabelled item of the same song is still the prepared one.
+        override fun isPreparedFor(item: TrackAudioItem): Boolean = preparedItem?.audioUrl == item.audioUrl
 
         override suspend fun prepare(
             item: TrackAudioItem,
@@ -1099,6 +1324,12 @@ class AndroidPlaybackOrchestratorCancellationTest {
             title = "Track $index",
             duration = 60_000L
         )
+    }
+
+    private fun Track.setQueueId(id: Long) {
+        val field = Track::class.java.getDeclaredField("queueId")
+        field.isAccessible = true
+        field.setLong(this, id)
     }
 
     private fun allocateTrack(): Track {

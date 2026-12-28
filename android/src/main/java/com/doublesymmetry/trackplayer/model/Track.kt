@@ -56,7 +56,7 @@ class Track(context: Context, bundle: Bundle, ratingType: Int) : TrackMetadata()
             }
         }
         setMetadata(context, bundle, ratingType)
-        queueId = System.currentTimeMillis()
+        queueId = TrackQueueIds.next()
         originalItem = bundle
     }
 }

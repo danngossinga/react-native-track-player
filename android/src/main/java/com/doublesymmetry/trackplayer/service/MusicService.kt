@@ -4,6 +4,7 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Binder
 import android.os.Build
@@ -11,6 +12,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
 import android.support.v4.media.RatingCompat
 import androidx.annotation.MainThread
@@ -105,6 +107,68 @@ class MusicService : HeadlessJsTaskService() {
     private var commandGeneration = 0L
     /** Whether a call or another app holds the audio (last remote-duck said paused). Main thread. */
     private var audioInterrupted = false
+    /**
+     * The crossfade backend's audio focus, held once for both engines (CrossfadeAudioFocus), when
+     * the engines do not take it themselves (no `autoHandleInterruptions`). Its losses and returns
+     * are reported as remote-duck, like the standard player's and iOS's interruptions. Main thread.
+     */
+    private val crossfadeAudioFocusLazy = lazy {
+        CrossfadeAudioFocus(
+            CrossfadeAudioFocus.AndroidPort(
+                getSystemService(Context.AUDIO_SERVICE) as AudioManager,
+                orchestratorAudioContentType
+            ),
+            systemDucks = CrossfadeAudioFocus.systemDucks(Build.VERSION.SDK_INT, orchestratorAudioContentType),
+            report = { paused, permanent ->
+                androidXfadeLog("audio_focus change paused=$paused permanent=$permanent")
+                emit(MusicEvents.BUTTON_DUCK, Bundle().apply {
+                    putBoolean(IS_FOCUS_LOSS_PERMANENT_KEY, permanent)
+                    putBoolean(IS_PAUSED_KEY, paused)
+                })
+            },
+            interrupted = { audioInterrupted = it }
+        )
+    }
+
+    /**
+     * Brings the crossfade backend's audio focus in line with [orchestrator] (CrossfadeAudioFocus
+     * acts on the rising edge of "means to play"). Called after every authoritative snapshot and
+     * when a crossfade backend becomes the active one (its activation publishes no snapshot).
+     * Runs on the next main-loop turn, after the surface's own posted publish: an app that targets
+     * Android 15 must be the top app or run a foreground service to get the focus, and a resume from
+     * the notification after a pause (which left the foreground) starts the foreground service only
+     * in that publish (Codex and Greptile review, PR 31). Several calls in one turn run once, on
+     * the latest orchestrator, whose state is read when it runs.
+     */
+    private fun syncCrossfadeAudioFocus(orchestrator: AndroidPlaybackOrchestrator) {
+        if (orchestratorHandlesAudioFocus) return
+        focusSyncTarget = orchestrator
+        if (focusSyncPosted) return
+        focusSyncPosted = true
+        focusSyncHandler.post {
+            focusSyncPosted = false
+            val target = focusSyncTarget ?: return@post
+            focusSyncTarget = null
+            if (!focusSyncClosed) syncCrossfadeAudioFocusNow(target)
+        }
+    }
+    private val focusSyncHandler by lazy { Handler(Looper.getMainLooper()) }
+    private var focusSyncPosted = false
+    private var focusSyncTarget: AndroidPlaybackOrchestrator? = null
+    /** Set by onDestroy: a sync still posted does nothing. */
+    private var focusSyncClosed = false
+    /** Gives the crossfade focus back now, and drops a sync still posted (it would ask again). */
+    private fun stopCrossfadeAudioFocus() {
+        focusSyncTarget = null
+        if (crossfadeAudioFocusLazy.isInitialized()) crossfadeAudioFocus.stopped()
+    }
+    private fun syncCrossfadeAudioFocusNow(orchestrator: AndroidPlaybackOrchestrator) {
+        if (orchestratorHandlesAudioFocus) return
+        val releasing = orchestrator.playbackState in FOCUS_RELEASING_STATES
+        if (!crossfadeAudioFocusLazy.isInitialized() && (releasing || !orchestrator.playWhenReady)) return
+        crossfadeAudioFocus.onPlayback(orchestrator.playWhenReady, releasing)
+    }
+    private val crossfadeAudioFocus: CrossfadeAudioFocus by crossfadeAudioFocusLazy
     /** The output warm-up's own thread (OutputWarmUp): its track starts and stops there. */
     private val outputWarmUpThread: HandlerThread by lazy {
         HandlerThread("rntp-output-warm-up").apply { start() }
@@ -116,7 +180,8 @@ class MusicService : HeadlessJsTaskService() {
      * Silence on the output while a finger is on a song (time to first sound, step 5b;
      * OutputWarmUp). Created at first use; its AudioTrack opens only on a press. It takes a
      * transient audio focus (on main, at the press) only when the player handles it
-     * (`autoHandleInterruptions`), as playing does. Kept as a Lazy so the playing publication and
+     * (`autoHandleInterruptions`), as the engines then do (without it, playing takes the
+     * crossfade backend's own focus, CrossfadeAudioFocus, not the warm-up). Kept as a Lazy so the playing publication and
      * onDestroy can skip it (and its thread) in an app that never warmed.
      */
     private val outputWarmUpLazy: Lazy<OutputWarmUp> = lazy {
@@ -419,6 +484,7 @@ class MusicService : HeadlessJsTaskService() {
                     // mapped state changes, so no play or pause flip of playWhenReady is lost.
                     publishPingPongPlayWhenReady(created.playWhenReady, force = false)
                     orchestratedMediaSurface?.publish(snapshot, "orchestrator")
+                    syncCrossfadeAudioFocus(created)
                 }
             }
         )
@@ -569,6 +635,7 @@ class MusicService : HeadlessJsTaskService() {
                     emit(MusicEvents.PLAYBACK_STATE, getPlayerStateBundle(orchestrator.playbackState))
                     publishPingPongPlayWhenReady(orchestrator.playWhenReady, force = true)
                     publishSurface("backend-initial")
+                    syncCrossfadeAudioFocus(orchestrator)
                 }
                 suspend fun admitAndPublishSurface(reason: String) {
                     eventAdmission.admitAfterProducerDrain(scope) {
@@ -578,6 +645,7 @@ class MusicService : HeadlessJsTaskService() {
                         )
                         publishPingPongPlayWhenReady(orchestrator.playWhenReady, force = true)
                         publishSurface(reason)
+                        syncCrossfadeAudioFocus(orchestrator)
                     }.join()
                 }
                 PingPongPlaybackBackend(
@@ -588,6 +656,10 @@ class MusicService : HeadlessJsTaskService() {
                     suspendControlSurface = {
                         eventAdmission.suspendAdmission()
                         surface.hide()
+                        // Handing over to another backend: give the focus back first, or the new
+                        // player's own request would reach us as a loss for good and pause the
+                        // music. A rollback takes it again (resumeControlSurface's sync).
+                        stopCrossfadeAudioFocus()
                     },
                     resumeControlSurface = { admitAndPublishSurface("backend-rollback") },
                     activateControlSurface = ::publishInitialSurface,
@@ -603,6 +675,8 @@ class MusicService : HeadlessJsTaskService() {
                     },
                     onDisposed = { disposed ->
                         surface.release()
+                        // The crossfade backend goes: its audio focus goes with it.
+                        stopCrossfadeAudioFocus()
                         if (playbackOrchestrator === disposed && playbackOrchestratorIdentity === identity) {
                             playbackOrchestrator = null
                             playbackOrchestratorIdentity = null
@@ -1098,8 +1172,9 @@ class MusicService : HeadlessJsTaskService() {
         index = backend.currentIndex,
         positionMs = backend.positionMs,
         commandGeneration = commandGeneration,
-        // The standard player says it with remote-duck; the crossfade engines hold their own
-        // audio focus, so their ExoPlayer suppression is read too.
+        // remote-duck says it for the standard player and for the crossfade backend's own focus
+        // (CrossfadeAudioFocus); with autoHandleInterruptions the crossfade engines hold their own
+        // focus, so their ExoPlayer suppression is read too.
         interrupted = audioInterrupted || playbackOrchestrator?.audioSuppressed == true
     )
 
@@ -1797,6 +1872,8 @@ class MusicService : HeadlessJsTaskService() {
         allPlayers().forEach { it.destroy() }
         playbackOrchestrator?.release()
         playbackOrchestrator = null
+        focusSyncClosed = true
+        stopCrossfadeAudioFocus()
 
         progressUpdateJob?.cancel()
         stallSampling?.cancel()
@@ -1847,6 +1924,14 @@ class MusicService : HeadlessJsTaskService() {
         const val CROSSFADE_KEY = "crossfade"
         const val IS_FOCUS_LOSS_PERMANENT_KEY = "permanent"
         const val IS_PAUSED_KEY = "paused"
+        /**
+         * States after which the crossfade backend gives its audio focus back (a pause keeps it).
+         * Not ERROR: a fade whose incoming song fails sets it while the outgoing song still plays,
+         * so the focus is kept, as across a pause, until playback stops (Codex review, PR 31).
+         */
+        private val FOCUS_RELEASING_STATES = setOf(
+            AudioPlayerState.STOPPED, AudioPlayerState.ENDED, AudioPlayerState.IDLE
+        )
 
         const val DEFAULT_JUMP_INTERVAL = 15.0
         const val DEFAULT_STOP_FOREGROUND_GRACE_PERIOD = 5
