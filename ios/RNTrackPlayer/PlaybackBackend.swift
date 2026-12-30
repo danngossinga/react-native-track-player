@@ -6,6 +6,10 @@ import Foundation
 let prepareTimeoutDefaultMs = 5000
 /// How long a crossfade engine waits for playback to start after `play` (`playStartTimeoutMs`).
 let playStartTimeoutDefaultMs = 8000
+/// How early, before the end of a song, the next song (already loaded on the other engine) is told
+/// to play at a seamless advance (`seamlessStartLeadMs`), so its first sound meets the last one of
+/// the song that ends. Same as Android. A value to tune by ear on phones.
+let seamlessStartLeadDefaultMs = 40
 /// How long the standard backend waits for a restored track to be ready (`standardReadyTimeoutMs`).
 let standardReadyTimeoutDefaultMs = 5000
 /// How long the standard backend waits for a seek to complete (`standardSeekTimeoutMs`).

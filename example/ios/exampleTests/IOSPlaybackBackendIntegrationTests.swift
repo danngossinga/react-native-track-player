@@ -1296,6 +1296,42 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertEqual(delegate.playbackErrors.count, 2)
     }
 
+    /// One player for every mode (Dan 2026-12-30): with no fade armed, the next song, preloaded on
+    /// the standby engine, starts at the end of the current one with no reload.
+    func test_realOrchestratorMovesToThePreloadedNextSongAtTheEndWithoutReloading() throws {
+        let fixtureURL = try bundledAudioURL()
+        let first = makeTrack(id: "first", url: fixtureURL, duration: 28.2)
+        let second = makeTrack(id: "second", url: fixtureURL, duration: 28.2)
+        let orchestrator = IOSPlaybackOrchestrator()
+        let delegate = RecordingOrchestratorDelegate()
+        orchestrator.delegate = delegate
+        orchestrator.replaceQueue([first, second])
+
+        let played = expectation(description: "first song playing")
+        orchestrator.skip(to: 0, playWhenReady: true) { _ in played.fulfill() }
+        wait(for: [played], timeout: 10)
+        // Let the preload of the second song end, then go near the end of the first.
+        let preloaded = expectation(description: "preload settled")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { preloaded.fulfill() }
+        wait(for: [preloaded], timeout: 5)
+        let loadsBefore = orchestrator.activeLoadCount
+        let sought = expectation(description: "seek near the end")
+        orchestrator.seek(to: 26.5) { _ in sought.fulfill() }
+        wait(for: [sought], timeout: 5)
+
+        let advanced = expectation(description: "advanced to the second song")
+        func poll() {
+            if orchestrator.currentIndex == 1 { advanced.fulfill(); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: poll)
+        }
+        poll()
+        wait(for: [advanced], timeout: 6)
+        XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore, "the preloaded song plays, nothing is loaded again")
+        XCTAssertEqual(delegate.activeTrackChanges.last ?? nil, 1)
+        XCTAssertEqual(orchestrator.state, .playingSingle)
+        orchestrator.pause()
+    }
+
     /// The `playBuffer` option (seconds) is taken when it is a finite number of at least 0; any
     /// other value keeps the default 2.5 s, which is ExoPlayer's start buffer on Android too.
     func test_playBufferOptionKeepsTheDefaultUnlessValid() {

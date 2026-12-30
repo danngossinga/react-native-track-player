@@ -131,6 +131,11 @@ final class IOSPlaybackOrchestrator {
             engineB.prepareTimeoutMs = prepareTimeoutMs
         }
     }
+    /// How early the next song starts at a seamless advance (ms), read at every advance.
+    var seamlessStartLeadMs: () -> Int = { seamlessStartLeadDefaultMs }
+    /// The seamless advance armed on the active engine (`armSeamlessAdvanceIfDue`): its run, from
+    /// and to indexes. Main thread.
+    private var seamlessAdvance: (runId: Int, fromIndex: Int, toIndex: Int)?
     /// How long playback may take to start after `play` (ms); both engines read it at every play.
     var playStartTimeoutMs: () -> Int = { playStartTimeoutDefaultMs } {
         didSet {
@@ -2010,6 +2015,96 @@ final class IOSPlaybackOrchestrator {
     /// The code of `reportActiveFailure`'s event, as Android's when its engine gives none.
     static let engineFailureCode = "crossfade_engine_error"
 
+    /// Moves on to the next song with no gap and no reload when no fade is armed: in the standard
+    /// and gapless modes (Dan 2026-12-30: one player for every mode, so these play on this player
+    /// too) and when a fade could not be armed. The next song is already loaded and ready at its
+    /// start on the standby engine (the preload); it is told to play `seamlessStartLeadMs` before
+    /// the current song ends, at a boundary AVPlayer calls on time. Before, this observer (every
+    /// 0.5 s) cut the song 0.15 s before its end and loaded the next one again: a gap. Armed once
+    /// less than `seamlessLookaheadSeconds` is left; a change of run (pause, seek, skip, fade, new
+    /// queue), of song or of engine drops it when it fires. Same rule as Android's
+    /// (startSeamlessAdvanceIfDue).
+    private func armSeamlessAdvanceIfDue() {
+        if let armed = seamlessAdvance {
+            if armed.runId == runId, armed.fromIndex == currentIndex { return }
+            activeEngine.clearBoundary()
+            seamlessAdvance = nil
+        }
+        guard state == .playingSingle, playWhenReady, !isFadeArmed(),
+              let next = nextIndex(after: currentIndex),
+              seamlessTargetReady(next) else { return }
+        let total = duration
+        let left = total - currentTime
+        guard total > 0, left <= Self.seamlessLookaheadSeconds else { return }
+        let armed = (runId: runId, fromIndex: currentIndex, toIndex: next)
+        seamlessAdvance = armed
+        let startAt = max(currentTime, total - Double(seamlessStartLeadMs()) / 1000)
+        IOSPlaybackLog.log("seamless advance armed from=\(armed.fromIndex) to=\(next) left=\(left) startAt=\(startAt)")
+        let outgoing = activeEngine
+        outgoing.observeBoundary(at: startAt) { [weak self] in
+            self?.runSeamlessAdvance(armed, outgoing: outgoing)
+        }
+    }
+
+    private func isFadeArmed() -> Bool {
+        crossfadeMutationLock.lock()
+        defer { crossfadeMutationLock.unlock() }
+        return scheduledCrossfade != nil || crossfadeContext != nil
+    }
+
+    /// The standby engine holds the song at `index`, ready at its start and silent.
+    private func seamlessTargetReady(_ index: Int) -> Bool {
+        return standbyEngineIndex == index &&
+            standbyEngine.state == .ready &&
+            standbyEngine.isReady &&
+            standbyEngine.currentTime <= Self.preparedPositionToleranceSeconds
+    }
+
+    private func runSeamlessAdvance(_ armed: (runId: Int, fromIndex: Int, toIndex: Int), outgoing: IOSCrossfadeEngine) {
+        guard let current = seamlessAdvance,
+              current.runId == armed.runId, current.fromIndex == armed.fromIndex, current.toIndex == armed.toIndex,
+              runId == armed.runId,
+              currentIndex == armed.fromIndex,
+              activeEngine === outgoing,
+              state == .playingSingle,
+              playWhenReady,
+              !isFadeArmed(),
+              seamlessTargetReady(armed.toIndex) else {
+            IOSPlaybackLog.log("seamless advance dropped from=\(armed.fromIndex)")
+            seamlessAdvance = nil
+            return
+        }
+        seamlessAdvance = nil
+        let lastTrack = currentTrack
+        let lastPosition = outgoing.currentTime
+        let incoming = standbyEngine
+        incoming.setVolume(volume)
+        incoming.play(rate: rate)
+        activeEngine = incoming
+        standbyEngine = outgoing
+        activeEngineIndex = armed.toIndex
+        standbyEngineIndex = nil
+        currentIndex = armed.toIndex
+        checkpoint(position: 0, reason: "seamless_advance", force: true)
+        IOSPlaybackLog.log("seamless advance started to=\(armed.toIndex) outgoingPosition=\(lastPosition) outgoingDuration=\(outgoing.duration)")
+        delegate?.playbackOrchestrator(
+            self,
+            didChangeActiveTrack: armed.toIndex,
+            lastIndex: armed.fromIndex,
+            lastTrack: lastTrack,
+            lastPosition: lastPosition
+        )
+        emitStateIfNeeded()
+        refreshNowPlaying()
+        scheduleEndObserver()
+        // The song that ends plays its last ms on the standby engine, which is reset and loads the
+        // song after next later, as after a fade.
+        schedulePostCrossfadeStandbyMaintenance(afterCrossfadeDurationMs: seamlessStartLeadMs())
+    }
+
+    /// Left of the song when the end observer arms the seamless advance: more than its period.
+    static let seamlessLookaheadSeconds = 1.0
+
     private func scheduleEndObserver() {
         endObserverWorkItem?.cancel()
         guard playWhenReady else { return }
@@ -2045,7 +2140,18 @@ final class IOSPlaybackOrchestrator {
             return
         }
         let total = duration
-        if total > 0 && currentTime >= max(0, total - 0.15) {
+        armSeamlessAdvanceIfDue()
+        // With a seamless advance armed, the song plays to its very end: the old early cut (0.15 s
+        // before the end) only moves on if the advance has not by then, once the engine stopped
+        // at the end of its item (AVPlayer pauses there; its last time may fall a little short).
+        let nearEnd = total > 0 && currentTime >= max(0, total - 0.15)
+        let endReached = seamlessAdvance == nil ? nearEnd : nearEnd && activeEngine.timeControlStatus == .paused
+        if endReached {
+            if seamlessAdvance != nil {
+                IOSPlaybackLog.log("seamless advance missed the end: load the next song")
+                activeEngine.clearBoundary()
+                seamlessAdvance = nil
+            }
             if let next = nextIndex(after: currentIndex) {
                 skip(to: next, initialTime: 0, reusePreparedStandby: false) { _ in }
             } else {

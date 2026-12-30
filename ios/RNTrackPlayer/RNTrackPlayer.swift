@@ -60,6 +60,8 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     private let playStartTimeout = TimeoutSetting(optionKey: "playStartTimeoutMs", defaultMs: playStartTimeoutDefaultMs)
     private let standardReadyTimeout = TimeoutSetting(optionKey: "standardReadyTimeoutMs", defaultMs: standardReadyTimeoutDefaultMs)
     private let standardSeekTimeout = TimeoutSetting(optionKey: "standardSeekTimeoutMs", defaultMs: standardSeekTimeoutDefaultMs)
+    /// How early the next song starts at a seamless advance (`seamlessStartLeadMs`).
+    private let seamlessStartLead = TimeoutSetting(optionKey: "seamlessStartLeadMs", defaultMs: seamlessStartLeadDefaultMs)
     /// The longest the output stays warm when nobody stops it (`outputWarmUpMaxMs`).
     private let outputWarmUpMaxHold = TimeoutSetting(optionKey: "outputWarmUpMaxMs", defaultMs: outputWarmUpMaxDefaultMs)
     /// The longest a play may wait without sound before it is stopped (`stallStopMs`, 0 = off).
@@ -624,6 +626,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
             let orchestrator = IOSPlaybackOrchestrator()
             orchestrator.prepareTimeoutMs = { [weak self] in self?.prepareTimeout.milliseconds ?? prepareTimeoutDefaultMs }
             orchestrator.playStartTimeoutMs = { [weak self] in self?.playStartTimeout.milliseconds ?? playStartTimeoutDefaultMs }
+            orchestrator.seamlessStartLeadMs = { [weak self] in self?.seamlessStartLead.milliseconds ?? seamlessStartLeadDefaultMs }
             orchestrator.playBufferSeconds = { [weak self] in self?.playBuffer.seconds ?? playBufferDefaultSeconds }
             orchestrator.lightStartSegments = { [weak self] in self?.lightStart.segments ?? lightStartSegmentsDefault }
             return PingPongPlaybackBackend(
@@ -965,6 +968,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         lightStart.apply(config)
         playbackOrchestrator.prepareTimeoutMs = { [weak self] in self?.prepareTimeout.milliseconds ?? prepareTimeoutDefaultMs }
         playbackOrchestrator.playStartTimeoutMs = { [weak self] in self?.playStartTimeout.milliseconds ?? playStartTimeoutDefaultMs }
+        playbackOrchestrator.seamlessStartLeadMs = { [weak self] in self?.seamlessStartLead.milliseconds ?? seamlessStartLeadDefaultMs }
         playbackOrchestrator.playBufferSeconds = { [weak self] in self?.playBuffer.seconds ?? playBufferDefaultSeconds }
         playbackOrchestrator.lightStartSegments = { [weak self] in self?.lightStart.segments ?? lightStartSegmentsDefault }
         let initialBackend: PlaybackBackendKind = crossfadeEnabled ? .pingPong : .standard
@@ -1159,10 +1163,10 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     }
 
     /// Takes the valid timeouts (`prepareTimeoutMs`, `playStartTimeoutMs`, `standardReadyTimeoutMs`,
-    /// `standardSeekTimeoutMs`, `outputWarmUpMaxMs`, `stallStopMs`) from setup or update options;
+    /// `standardSeekTimeoutMs`, `outputWarmUpMaxMs`, `stallStopMs`, `seamlessStartLeadMs`) from setup or update options;
     /// any other value is ignored.
     private func applyTimeouts(_ options: [String: Any]) {
-        for setting in [prepareTimeout, playStartTimeout, standardReadyTimeout, standardSeekTimeout, outputWarmUpMaxHold, stallStop] {
+        for setting in [prepareTimeout, playStartTimeout, standardReadyTimeout, standardSeekTimeout, outputWarmUpMaxHold, stallStop, seamlessStartLead] {
             switch setting.apply(options) {
             case true?: IOSPlaybackLog.log("\(setting.optionKey) set to \(setting.milliseconds)ms")
             case false?: IOSPlaybackLog.log("\(setting.optionKey) ignored, kept \(setting.milliseconds)ms")

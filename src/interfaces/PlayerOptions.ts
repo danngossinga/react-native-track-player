@@ -168,6 +168,15 @@ export interface PlayerOptions {
    */
   interruptionForegroundHoldMs?: number;
   /**
+   * iOS and Android, crossfade player: how early, in milliseconds, the next song (already loaded
+   * on the second engine) is told to play before the current song ends when no fade is armed
+   * (the standard and gapless modes on this player, or a fade that could not be armed), so the
+   * two sounds meet with no gap and no reload. Defaults to 40 (a ready player takes a few tens of
+   * ms to make sound); an overlap is heard less than a gap. Read at every advance. Same bounds as
+   * `prepareTimeoutMs`.
+   */
+  seamlessStartLeadMs?: number;
+  /**
    * iOS and Android: the longest, in milliseconds, the output stays warm after
    * `setOutputWarm(true)` when nobody ends it (no play, no `setOutputWarm(false)`). Defaults to
    * 10000. Same bounds and rules as `prepareTimeoutMs`.

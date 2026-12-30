@@ -93,6 +93,8 @@ class MusicService : HeadlessJsTaskService() {
     private val standardReadyTimeout = TimeoutSetting(DEFAULT_STANDARD_READY_TIMEOUT_MS)
     /** The crossfade engines' wait for playback to start (`playStartTimeoutMs`), read by every orchestrator. */
     private val playStartTimeout = TimeoutSetting(DEFAULT_PLAY_START_TIMEOUT_MS)
+    /** How early the next song starts at a seamless advance (`seamlessStartLeadMs`), read at every advance. */
+    private val seamlessStartLead = TimeoutSetting(DEFAULT_SEAMLESS_START_LEAD_MS)
     /** The standard backend's wait for a seek (`standardSeekTimeoutMs`), read at every seek. */
     private val standardSeekTimeout = TimeoutSetting(DEFAULT_STANDARD_SEEK_TIMEOUT_MS)
     /** The longest the output stays warm when nobody stops it (`outputWarmUpMaxMs`). */
@@ -547,6 +549,7 @@ class MusicService : HeadlessJsTaskService() {
         // Read at every load and play: a later updateOptions reaches every engine.
         created.prepareTimeoutMs = { prepareTimeout.milliseconds }
         created.playStartTimeoutMs = { playStartTimeout.milliseconds }
+        created.seamlessStartLeadMs = { seamlessStartLead.milliseconds }
         Timber.tag("RNTP-Crossfade").d("[XF-ORCH] engine=android-ping-pong")
         return created
     }
@@ -825,12 +828,14 @@ class MusicService : HeadlessJsTaskService() {
 
     /**
      * Takes the valid timeouts (`prepareTimeoutMs`, `playStartTimeoutMs`, `standardReadyTimeoutMs`,
-     * `standardSeekTimeoutMs`, `outputWarmUpMaxMs`, `stallStopMs`, `interruptionForegroundHoldMs`) from setup or update options; any other value is ignored, and one
+     * `standardSeekTimeoutMs`, `outputWarmUpMaxMs`, `stallStopMs`, `interruptionForegroundHoldMs`,
+     * `seamlessStartLeadMs`) from setup or update options; any other value is ignored, and one
      * left out keeps its current value.
      */
     private fun applyTimeouts(options: Bundle?) {
         applyTimeout(options, PREPARE_TIMEOUT_KEY, prepareTimeout)
         applyTimeout(options, PLAY_START_TIMEOUT_KEY, playStartTimeout)
+        applyTimeout(options, SEAMLESS_START_LEAD_KEY, seamlessStartLead)
         applyTimeout(options, STANDARD_READY_TIMEOUT_KEY, standardReadyTimeout)
         applyTimeout(options, STANDARD_SEEK_TIMEOUT_KEY, standardSeekTimeout)
         applyTimeout(options, OUTPUT_WARM_UP_MAX_KEY, outputWarmUpMaxHold)

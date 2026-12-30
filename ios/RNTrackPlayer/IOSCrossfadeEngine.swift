@@ -114,6 +114,8 @@ final class IOSCrossfadeEngine {
     /// until the next load or reset. A timeout or a cancelled seek is not one: Android's engine
     /// keeps only ExoPlayer's own error too.
     private var loadFailure: Error?
+    /// The token of `observeBoundary`, removed with `clearBoundary`.
+    private var boundaryObserver: Any?
 
     init(name: String = "engine") {
         self.name = name
@@ -373,6 +375,27 @@ final class IOSCrossfadeEngine {
         IOSPlaybackLog.log("audio_playout_start engine=\(name) startMs=\(Int64(Date().timeIntervalSince1970 * 1000))")
     }
 
+    /// One callback at a position of the current item (`addBoundaryTimeObserver`, on main), which
+    /// AVPlayer calls when playback crosses it, to the ms, where a poll would be late by its period
+    /// (the seamless advance, IOSPlaybackOrchestrator). A new one, a load or a reset removes the
+    /// last one. A seek over the position does not call it (AVPlayer's rule).
+    func observeBoundary(at seconds: Double, _ block: @escaping () -> Void) {
+        clearBoundary()
+        let time = CMTime(seconds: max(0, seconds), preferredTimescale: 1000)
+        let currentGeneration = generation
+        boundaryObserver = player.addBoundaryTimeObserver(forTimes: [NSValue(time: time)], queue: .main) { [weak self] in
+            guard let self, self.generation == currentGeneration else { return }
+            self.clearBoundary()
+            block()
+        }
+    }
+
+    func clearBoundary() {
+        guard let observer = boundaryObserver else { return }
+        boundaryObserver = nil
+        player.removeTimeObserver(observer)
+    }
+
     func pause() {
         IOSPlaybackLog.log("\(name) pause")
         player.pause()
@@ -392,6 +415,7 @@ final class IOSCrossfadeEngine {
         IOSPlaybackLog.log("\(name) reset")
         generation += 1
         loadFailure = nil
+        clearBoundary()
         itemStatusObservation?.invalidate()
         itemStatusObservation = nil
         timeControlObservation?.invalidate()

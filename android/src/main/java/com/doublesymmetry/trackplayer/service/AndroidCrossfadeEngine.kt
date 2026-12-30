@@ -418,6 +418,15 @@ internal const val STANDARD_READY_TIMEOUT_KEY = "standardReadyTimeoutMs"
 internal const val DEFAULT_PLAY_START_TIMEOUT_MS = 8000L
 internal const val PLAY_START_TIMEOUT_KEY = "playStartTimeoutMs"
 
+/**
+ * How early, before the end of a song, the next song (already loaded on the other engine) is told
+ * to play at a seamless advance (`seamlessStartLeadMs`), so its first sound meets the last one of
+ * the song that ends: a ready player takes a few tens of ms to make sound. Same as iOS. A value
+ * to tune by ear on phones (an overlap is heard less than a gap).
+ */
+internal const val DEFAULT_SEAMLESS_START_LEAD_MS = 40L
+internal const val SEAMLESS_START_LEAD_KEY = "seamlessStartLeadMs"
+
 /** How long the standard backend waits for a seek to complete (`standardSeekTimeoutMs`). Same as iOS. */
 internal const val DEFAULT_STANDARD_SEEK_TIMEOUT_MS = 25000L
 internal const val STANDARD_SEEK_TIMEOUT_KEY = "standardSeekTimeoutMs"

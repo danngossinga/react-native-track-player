@@ -807,6 +807,71 @@ class PlayStartWaitTest {
         assertEquals("android-unspecified", playbackErrorCode("ERROR_CODE_UNSPECIFIED"))
     }
 
+    // One player for every mode (Dan 2026-12-30): with no fade armed, the next song, already
+    // loaded on the other engine, starts right at the end of this one, with no reload.
+    @Test
+    fun theNextSongStartsOnItsLoadedEngineRightAtTheEndWithNoFadeArmed() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        assertEquals(1, rig.b.prepares)
+        val loadsOnB = rig.b.prepares
+
+        rig.a.position = 59_500L
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals("armed, not started yet", 0, rig.orchestrator.currentIndex)
+        rig.a.position = 59_970L
+        advanceTimeBy(60L)
+        runCurrent()
+
+        assertEquals(1, rig.orchestrator.currentIndex)
+        assertTrue(rig.b.playWhenReady)
+        assertEquals("no reload", loadsOnB, rig.b.prepares)
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aPauseBeforeTheEndDropsTheSeamlessAdvance() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        rig.a.position = 59_500L
+        advanceTimeBy(300L)
+        runCurrent()
+
+        rig.orchestrator.pause()
+        rig.a.position = 59_990L
+        advanceTimeBy(500L)
+        runCurrent()
+
+        assertEquals(0, rig.orchestrator.currentIndex)
+        assertFalse(rig.b.playWhenReady)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun anArmedFadeOwnsTheEndOfTheSong() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        supervisorScope {
+            val fade = async { rig.orchestrator.crossFade(8_000.0, 20.0, 1.0, 59_990.0) }
+            advanceTimeBy(100L)
+            rig.a.position = 59_970L
+            advanceTimeBy(600L)
+            runCurrent()
+            assertEquals(0, rig.orchestrator.currentIndex)
+            assertFalse(rig.b.playWhenReady)
+            fade.cancel()
+        }
+        rig.orchestrator.release()
+    }
+
     // Time to sound (2026-12-07): a tap on the next song, already preloaded on the standby
     // player, reset both players and loaded it again (about 100 ms on the emulator). The ready
     // standby now becomes the active player, as at the end of a crossfade, with no new load.

@@ -99,6 +99,11 @@ Added fork surface:
   has not started (the music plays on), so it can be armed again, for example
   with a new length; resolves whether one was cancelled.
 - `playback-crossfade-state` reports sanitized native crossfade state.
+- With no fade armed, the crossfade path moves to the next song with no gap and
+  no reload: the next song, preloaded on the second engine, starts
+  `seamlessStartLeadMs` (default 40) before the current one ends (Android reads
+  the position, iOS uses an AVPlayer boundary). So the standard and gapless
+  modes can play on the same player as the fade.
 - `playback-error` is sent by the crossfade path too, once per failed load,
   when the current song cannot play (expired link, server error, unreadable
   file), on load, natural advance, seek or mid-play, and the state becomes

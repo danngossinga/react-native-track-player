@@ -105,6 +105,9 @@ internal class AndroidPlaybackOrchestrator private constructor(
     /** How long playback may take in all to start after a play (ms), read at every wait like [prepareTimeoutMs]. */
     var playStartTimeoutMs: () -> Long = { DEFAULT_PLAY_START_TIMEOUT_MS }
 
+    /** How early the next song starts at a seamless advance (ms), read at every advance. */
+    var seamlessStartLeadMs: () -> Long = { DEFAULT_SEAMLESS_START_LEAD_MS }
+
     constructor(
         context: Context,
         scope: CoroutineScope,
@@ -129,6 +132,8 @@ internal class AndroidPlaybackOrchestrator private constructor(
     private var lastEmittedPlaybackState: AudioPlayerState? = null
     private var preloadJob: Job? = null
     private var standbyMaintenanceJob: Job? = null
+    /** The seamless advance waiting for the end of the current song ([startSeamlessAdvanceIfDue]). */
+    private var seamlessJob: Job? = null
     private var preloadTargetIndex: Int? = null
     private var queueGeneration: Long = 0L
     private var monitorJob: Job? = null
@@ -1093,6 +1098,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
     fun release() {
         operationController.invalidate("release")
         cancelPlayStart("release")
+        seamlessJob?.cancel()
         preloadJob?.cancel()
         standbyMaintenanceJob?.cancel()
         standbyMaintenanceJob = null
@@ -1425,7 +1431,10 @@ internal class AndroidPlaybackOrchestrator private constructor(
     private suspend fun monitorActiveEngine() {
         if (reportActiveEngineFailure()) return
         if (state != AndroidPlaybackOrchestratorState.PLAYING_SINGLE || !playWhenReady) return
+        startSeamlessAdvanceIfDue()
         if (activeEngine.playbackState != Player.STATE_ENDED) return
+        // The seamless advance owns the end of this song; it moves on by itself.
+        if (seamlessJob?.isActive == true) return
         val endedIndex = currentIndex
         val endedPosition = activeEngine.positionMs
         val nextIndex = nextIndexFor(currentIndex)
@@ -1435,6 +1444,81 @@ internal class AndroidPlaybackOrchestrator private constructor(
             setState(AndroidPlaybackOrchestratorState.ENDED)
             delegate.onQueueEnded(endedIndex, endedPosition)
         }
+    }
+
+    /**
+     * Moves on to the next song with no gap and no reload when no fade is armed: in the standard
+     * and gapless modes (Dan 2026-12-30: one player for every mode, so these play on this player
+     * too) and when a fade could not be armed. The next song is already loaded and ready at its
+     * start on the other engine (the preload); it is told to play [seamlessStartLeadMs] before the
+     * current song ends, so the two sounds meet. Before, the end was seen up to 250 ms late
+     * (this monitor) and the next song was loaded again from nothing: a gap of a few hundred ms.
+     *
+     * Armed from the monitor once less than [SEAMLESS_LOOKAHEAD_MS] is left; the wait then reads
+     * the position every [SEAMLESS_CHECK_MIN_MS] to [SEAMLESS_CHECK_MAX_MS] ms, as an armed fade's
+     * wait does. Anything that changes the song, the queue, the play intent or the engines (a
+     * pause, seek, skip, fade, new queue) is seen at the next check and ends the wait; a song
+     * whose end it missed still ends through the monitor, as before. Same rule as iOS's
+     * (`armSeamlessAdvanceIfDue`).
+     */
+    private fun startSeamlessAdvanceIfDue() {
+        if (seamlessJob?.isActive == true) return
+        if (activeCrossfadeCancellation != null) return
+        val fromIndex = currentIndex
+        val toIndex = nextIndexFor(fromIndex) ?: return
+        if (!seamlessTargetReady(toIndex)) return
+        val outgoing = activeEngine
+        val durationMs = outgoing.durationMs
+        if (durationMs <= 0L || durationMs - outgoing.positionMs > SEAMLESS_LOOKAHEAD_MS) return
+        val generation = queueGeneration
+        androidXfadeLog("seamless advance armed fromIndex=$fromIndex toIndex=$toIndex leftMs=${durationMs - outgoing.positionMs}")
+        seamlessJob = scope.launch {
+            fun stillDue() = playWhenReady &&
+                state == AndroidPlaybackOrchestratorState.PLAYING_SINGLE &&
+                queueGeneration == generation &&
+                currentIndex == fromIndex &&
+                activeEngine === outgoing &&
+                activeCrossfadeCancellation == null &&
+                seamlessTargetReady(toIndex)
+            while (true) {
+                if (!stillDue()) {
+                    androidXfadeLog("seamless advance dropped fromIndex=$fromIndex")
+                    return@launch
+                }
+                val leftMs = outgoing.durationMs - outgoing.positionMs
+                val waitMs = leftMs - seamlessStartLeadMs()
+                if (waitMs <= 0L) break
+                delay(waitMs.coerceIn(SEAMLESS_CHECK_MIN_MS, SEAMLESS_CHECK_MAX_MS))
+            }
+            val incoming = standbyEngine
+            val endedPositionMs = outgoing.positionMs
+            incoming.setVolume(volume)
+            incoming.play(rate)
+            activeEngine = incoming
+            standbyEngine = outgoing
+            preloadTargetIndex = null
+            currentIndex = toIndex
+            nowPlayingOverride = null
+            androidXfadeLog(
+                "seamless advance started toIndex=$toIndex outgoingPositionMs=$endedPositionMs " +
+                    "outgoingDurationMs=${outgoing.durationMs} engine=${incoming.name}"
+            )
+            delegate.onActiveTrackChanged(toIndex, fromIndex, endedPositionMs)
+            delegate.onNowPlayingChanged(toIndex)
+            setState(AndroidPlaybackOrchestratorState.PLAYING_SINGLE)
+            // The song that ends plays its last ms on the standby engine, which is reset and
+            // loads the song after next later, as after a fade.
+            schedulePostCrossfadeStandbyMaintenance(crossfadeDurationMs = seamlessStartLeadMs())
+        }
+    }
+
+    /** The standby engine holds the song at [index], ready at its start and silent. */
+    private fun seamlessTargetReady(index: Int): Boolean {
+        val item = queue.getOrNull(index) ?: return false
+        return standbyEngine.isPreparedFor(item) &&
+            standbyEngine.isReady &&
+            !standbyEngine.isPlaying &&
+            standbyEngine.positionMs <= PREPARED_POSITION_TOLERANCE_MS
     }
 
     /**
@@ -1689,6 +1773,10 @@ internal class AndroidPlaybackOrchestrator private constructor(
             AndroidPlaybackOrchestratorState.SKIPPING
         )
 
+        /** Left of the song when the monitor arms the seamless advance: more than one monitor look. */
+        const val SEAMLESS_LOOKAHEAD_MS = 1000L
+        private const val SEAMLESS_CHECK_MIN_MS = 5L
+        private const val SEAMLESS_CHECK_MAX_MS = 50L
         const val PREVIOUS_RESTART_THRESHOLD_MS = 3000L
         const val CROSSFADE_RUNNING_EVENT_INTERVAL_MS = 250L
         const val PREPARED_POSITION_TOLERANCE_MS = 250L
