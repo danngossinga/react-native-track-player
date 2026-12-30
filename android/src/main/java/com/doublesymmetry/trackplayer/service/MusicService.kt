@@ -190,6 +190,9 @@ class MusicService : HeadlessJsTaskService() {
      * the latest orchestrator, whose state is read when it runs.
      */
     private fun syncCrossfadeAudioFocus(orchestrator: AndroidPlaybackOrchestrator) {
+        // Also the unplug listener (CrossfadeBecomingNoisy), at once: whatever handles the
+        // focus, nothing else pauses the engines on an unplug.
+        syncCrossfadeBecomingNoisy(orchestrator)
         if (orchestratorHandlesAudioFocus) return
         focusSyncTarget = orchestrator
         if (focusSyncPosted) return
@@ -206,8 +209,12 @@ class MusicService : HeadlessJsTaskService() {
     private var focusSyncTarget: AndroidPlaybackOrchestrator? = null
     /** Set by onDestroy: a sync still posted does nothing. */
     private var focusSyncClosed = false
-    /** Gives the crossfade focus back now, and drops a sync still posted (it would ask again). */
+    /**
+     * Gives the crossfade focus back now, and drops a sync still posted (it would ask again). The
+     * unplug listener stops with it: both belong to the crossfade backend while it is active.
+     */
     private fun stopCrossfadeAudioFocus() {
+        if (crossfadeBecomingNoisyLazy.isInitialized()) crossfadeBecomingNoisy.stop()
         focusSyncTarget = null
         if (crossfadeAudioFocusLazy.isInitialized()) crossfadeAudioFocus.stopped()
         // The focus is given back: no "focus back" will end the hold, so end it here.
@@ -220,6 +227,52 @@ class MusicService : HeadlessJsTaskService() {
         crossfadeAudioFocus.onPlayback(orchestrator.playWhenReady, releasing)
     }
     private val crossfadeAudioFocus: CrossfadeAudioFocus by crossfadeAudioFocusLazy
+
+    /**
+     * Pauses the crossfade backend on an unplug (CrossfadeBecomingNoisy), as the standard player
+     * pauses by itself. Listens while the authoritative crossfade backend means to play; stopped
+     * with the focus at a handover, a disposal and onDestroy. Main thread.
+     */
+    private val crossfadeBecomingNoisyLazy = lazy {
+        CrossfadeBecomingNoisy(CrossfadeBecomingNoisy.AndroidPort(this)) {
+            androidXfadeLog("becoming_noisy pause")
+            scope.launch {
+                // The service scope has no handler: a failure here must not end the service.
+                try {
+                    pauseCrossfadeForBecomingNoisy()
+                } catch (error: Exception) {
+                    androidXfadeLog("becoming_noisy pause failed error=${error.message}")
+                }
+            }
+        }
+    }
+    private val crossfadeBecomingNoisy: CrossfadeBecomingNoisy by crossfadeBecomingNoisyLazy
+
+    private fun syncCrossfadeBecomingNoisy(orchestrator: AndroidPlaybackOrchestrator) {
+        if (focusSyncClosed) return
+        val wantsToPlay = CrossfadeBecomingNoisy.pausesOnUnplug(
+            orchestrator.playWhenReady,
+            orchestrator.playbackState
+        )
+        if (!crossfadeBecomingNoisyLazy.isInitialized() && !wantsToPlay) return
+        crossfadeBecomingNoisy.onPlayback(wantsToPlay)
+    }
+
+    /** The fan's own pause, on the crossfade backend only, if it still means to play. */
+    @MainThread
+    private suspend fun pauseCrossfadeForBecomingNoisy() {
+        val facade = playbackBackendFacade ?: return
+        facade.withCurrentBackend { current ->
+            val backend = current as AndroidPlaybackBackendRouting
+            if (backend.type != PlaybackBackendType.PING_PONG) return@withCurrentBackend
+            if (!CrossfadeBecomingNoisy.pausesOnUnplug(backend.playWhenReady, backend.playbackState)) {
+                return@withCurrentBackend
+            }
+            commandGeneration++
+            backend.pause()
+            refreshOrchestratedMediaSurface(reason = "becoming-noisy")
+        }
+    }
     /** The output warm-up's own thread (OutputWarmUp): its track starts and stops there. */
     private val outputWarmUpThread: HandlerThread by lazy {
         HandlerThread("rntp-output-warm-up").apply { start() }

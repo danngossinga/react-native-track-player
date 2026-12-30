@@ -3,6 +3,19 @@ import XCTest
 @testable import RNTrackPlayerBackendCore
 
 final class PlaybackBackendTransactionTests: XCTestCase {
+    // An unplug pauses the crossfade player only while it means to play (crossfadePausesOnUnplug).
+
+    func testAnUnplugPausesTheCrossfadePlayerOnlyWhileItMeansToPlay() {
+        for state in ["playing", "buffering", "loading", "ready", "paused"] {
+            XCTAssertTrue(crossfadePausesOnUnplug(isCrossfade: true, playWhenReady: true, state: state), state)
+        }
+        for state in ["none", "stopped", "ended", "error"] {
+            XCTAssertFalse(crossfadePausesOnUnplug(isCrossfade: true, playWhenReady: true, state: state), state)
+        }
+        XCTAssertFalse(crossfadePausesOnUnplug(isCrossfade: true, playWhenReady: false, state: "paused"))
+        XCTAssertFalse(crossfadePausesOnUnplug(isCrossfade: false, playWhenReady: true, state: "playing"))
+    }
+
     // The crossfade engines' load timeout (`prepareTimeoutMs`): parser, stored value, backend step.
 
     func testPrepareTimeoutOptionTakesMillisecondsFromOneTo2147483646() {

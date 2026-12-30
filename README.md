@@ -111,6 +111,10 @@ Added fork surface:
   (`android-io-bad-http-status`...); iOS sends `crossfade_engine_error` with
   the system's message. A timeout is not reported (the stall watchdog stops a
   silent play). A song failing during a fade is reported once the fade ends.
+- The crossfade path pauses when the sound would move to the phone's speaker
+  (headphones unplugged, Bluetooth headset gone), as the standard path does:
+  Android listens to "becoming noisy", iOS to the `oldDeviceUnavailable` route
+  change. JS sees the paused state, no other event.
 
 Current validated scope:
 

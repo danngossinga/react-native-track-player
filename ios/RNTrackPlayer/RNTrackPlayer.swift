@@ -285,6 +285,30 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
 
     @objc private func handleAudioSessionRouteChange(notification: Notification) {
         checkpointOrchestratorForSystemEvent("audioRouteChange")
+        pauseCrossfadeIfOutputWentAway(notification)
+    }
+
+    /// Headphones unplugged or a Bluetooth headset gone (`oldDeviceUnavailable`): the system stops
+    /// each AVPlayer by itself, which the standard player (SwiftAudioEx) observes and publishes
+    /// as paused. The crossfade player's engines stop too, but its orchestrator still believed it
+    /// played, so JS saw "playing" in silence until the stall watchdog. Its own pause makes the
+    /// state true, as Android's crossfade player does on its "becoming noisy" broadcast
+    /// (CrossfadeBecomingNoisy.kt). Owner's rule (2026-12-30): one player for every mode.
+    private func pauseCrossfadeIfOutputWentAway(_ notification: Notification) {
+        guard let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              AVAudioSession.RouteChangeReason(rawValue: rawReason) == .oldDeviceUnavailable else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.useOrchestratedCrossfade else { return }
+            self.withActivePlaybackBackendSerialized({ backend in
+                guard crossfadePausesOnUnplug(
+                    isCrossfade: backend.kind == .pingPong,
+                    playWhenReady: backend.publicPlayWhenReady,
+                    state: backend.playbackState.rawValue
+                ) else { return }
+                IOSPlaybackLog.log("output went away: pause")
+                backend.pause()
+            }) { _ in }
+        }
     }
 
     @objc private func handleAudioSessionMediaServicesWereReset() {

@@ -255,6 +255,16 @@ func performPlaybackBackendOnMainSync<Value>(
     return value!
 }
 
+/// Whether an unplug (headphones out, Bluetooth headset gone) pauses the player: only the
+/// crossfade player (the standard one is paused by the system and SwiftAudioEx), and only while
+/// it means to play, so an ended queue, a stop or an error keeps its state and a paused load
+/// keeps running. Same rule as Android's (CrossfadeBecomingNoisy.pausesOnUnplug). `state` is a
+/// State raw value (pure, so the core test target checks it without a player).
+func crossfadePausesOnUnplug(isCrossfade: Bool, playWhenReady: Bool, state: String) -> Bool {
+    guard isCrossfade, playWhenReady else { return false }
+    return !["none", "stopped", "ended", "error"].contains(state)
+}
+
 protocol PlaybackBackend: AnyObject {
     var kind: PlaybackBackendKind { get }
     var identity: AnyObject { get }
