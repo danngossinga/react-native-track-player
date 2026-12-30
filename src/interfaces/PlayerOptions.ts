@@ -172,7 +172,8 @@ export interface PlayerOptions {
    * on the second engine) is told to play before the current song ends when no fade is armed
    * (the standard and gapless modes on this player, or a fade that could not be armed), so the
    * two sounds meet with no gap and no reload. Defaults to 40 (a ready player takes a few tens of
-   * ms to make sound); an overlap is heard less than a gap. Read at every advance. Same bounds as
+   * ms to make sound); an overlap is heard less than a gap. At most 500 is used. Read at every
+   * advance. Same bounds as
    * `prepareTimeoutMs`.
    */
   seamlessStartLeadMs?: number;

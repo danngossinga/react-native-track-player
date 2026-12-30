@@ -822,6 +822,7 @@ class PlayStartWaitTest {
         advanceTimeBy(300L)
         runCurrent()
         assertEquals("armed, not started yet", 0, rig.orchestrator.currentIndex)
+        rig.delegate.reset()
         rig.a.position = 59_970L
         advanceTimeBy(60L)
         runCurrent()
@@ -830,6 +831,53 @@ class PlayStartWaitTest {
         assertTrue(rig.b.playWhenReady)
         assertEquals("no reload", loadsOnB, rig.b.prepares)
         assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        // The song that ends is not cut: it keeps playing its last ms on the other engine.
+        assertTrue(rig.a.playWhenReady)
+        // The end the monitor sees afterwards does not move on a second time.
+        rig.a.ended = true
+        advanceTimeBy(600L)
+        runCurrent()
+        assertEquals(1, rig.orchestrator.currentIndex)
+        assertEquals("one track change, from the first song", 1, rig.delegate.trackChanges.count { it == (1 to 0) })
+        assertFalse("no loading state at the handover", AudioPlayerState.LOADING in rig.delegate.states)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aSeekBackBeforeTheEndDropsTheSeamlessAdvance() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        rig.a.position = 59_500L
+        advanceTimeBy(300L)
+        runCurrent()
+
+        rig.orchestrator.seekTo(10_000L)
+        advanceTimeBy(2_000L)
+        runCurrent()
+
+        assertEquals(0, rig.orchestrator.currentIndex)
+        assertFalse(rig.b.playWhenReady)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aLeadAboveItsBoundDoesNotStartTheNextSongEarly() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.seamlessStartLeadMs = { 5_000L }
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        rig.a.position = 59_100L
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals("900 ms left, lead bounded to 500 ms", 0, rig.orchestrator.currentIndex)
+
+        rig.a.position = 59_550L
+        advanceTimeBy(60L)
+        runCurrent()
+        assertEquals(1, rig.orchestrator.currentIndex)
         rig.orchestrator.release()
     }
 
@@ -1119,7 +1167,11 @@ class PlayStartWaitTest {
         val crossfades = mutableListOf<Pair<String, String?>>()
         fun reset() { states.clear(); crossfades.clear() }
         override fun onPlaybackStateChanged(state: AudioPlayerState) { states += state }
-        override fun onActiveTrackChanged(index: Int?, previousIndex: Int?, oldPositionMs: Long, previousItem: TrackAudioItem?) = Unit
+        /** Track changes told to JS, as (new index, previous index). */
+        val trackChanges = mutableListOf<Pair<Int?, Int?>>()
+        override fun onActiveTrackChanged(index: Int?, previousIndex: Int?, oldPositionMs: Long, previousItem: TrackAudioItem?) {
+            trackChanges += index to previousIndex
+        }
         override fun onQueueEnded(index: Int, positionMs: Long) = Unit
         override fun onCrossfadeState(
             state: String, fromIndex: Int, toIndex: Int, elapsedMs: Int?, fromVolume: Float?, toVolume: Float?, errorCode: String?

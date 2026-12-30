@@ -116,6 +116,8 @@ final class IOSCrossfadeEngine {
     private var loadFailure: Error?
     /// The token of `observeBoundary`, removed with `clearBoundary`.
     private var boundaryObserver: Any?
+    /// Counts the boundaries set, so a callback only clears its own observer.
+    private var boundaryId = 0
 
     init(name: String = "engine") {
         self.name = name
@@ -383,8 +385,12 @@ final class IOSCrossfadeEngine {
         clearBoundary()
         let time = CMTime(seconds: max(0, seconds), preferredTimescale: 1000)
         let currentGeneration = generation
+        boundaryId &+= 1
+        let mine = boundaryId
         boundaryObserver = player.addBoundaryTimeObserver(forTimes: [NSValue(time: time)], queue: .main) { [weak self] in
-            guard let self, self.generation == currentGeneration else { return }
+            // Only its own observer: a newer one set in between is left alone.
+            guard let self, self.generation == currentGeneration, self.boundaryId == mine,
+                  self.boundaryObserver != nil else { return }
             self.clearBoundary()
             block()
         }

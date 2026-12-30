@@ -769,6 +769,11 @@ final class IOSPlaybackOrchestrator {
                     self.emitStateIfNeeded()
                     self.refreshNowPlaying()
                     self.reportActiveFailure()
+                    // The seek emptied the standby: load the next song again so the end of this
+                    // one still hands over with no gap, as Android keeps its preload on a seek.
+                    if self.playWhenReady && self.state == .playingSingle {
+                        self.preloadNextIfPossible()
+                    }
                 }
             }) else { return }
             completionGate.resolve(result)
@@ -2038,29 +2043,57 @@ final class IOSPlaybackOrchestrator {
         guard total > 0, left <= Self.seamlessLookaheadSeconds else { return }
         let armed = (runId: runId, fromIndex: currentIndex, toIndex: next)
         seamlessAdvance = armed
-        let startAt = max(currentTime, total - Double(seamlessStartLeadMs()) / 1000)
-        IOSPlaybackLog.log("seamless advance armed from=\(armed.fromIndex) to=\(next) left=\(left) startAt=\(startAt)")
+        let leadSeconds = seamlessLeadSeconds()
         let outgoing = activeEngine
-        outgoing.observeBoundary(at: startAt) { [weak self] in
-            self?.runSeamlessAdvance(armed, outgoing: outgoing)
+        // Already past the start point: go now, a boundary behind the playhead never fires.
+        if left <= leadSeconds {
+            IOSPlaybackLog.log("seamless advance due at once from=\(armed.fromIndex) to=\(next) left=\(left)")
+            _ = runSeamlessAdvance(armed, outgoing: outgoing)
+            return
         }
+        let startAt = total - leadSeconds
+        IOSPlaybackLog.log("seamless advance armed from=\(armed.fromIndex) to=\(next) left=\(left) startAt=\(startAt)")
+        outgoing.observeBoundary(at: startAt) { [weak self, weak outgoing] in
+            guard let self, let outgoing else { return }
+            _ = self.runSeamlessAdvance(armed, outgoing: outgoing)
+        }
+        // If the boundary is missed (an item whose last time falls short of its duration, a high
+        // rate), the end check comes right after the expected end rather than up to 0.5 s later.
+        scheduleEndObserver(afterSeconds: left / Double(max(rate, 0.1)) + 0.05)
+    }
+
+    /// The lead in seconds, kept below the lookahead so the start point is always ahead when armed.
+    private func seamlessLeadSeconds() -> Double {
+        let ms = min(max(0, seamlessStartLeadMs()), Self.seamlessLeadMaxMs)
+        return Double(ms) / 1000
     }
 
     private func isFadeArmed() -> Bool {
         crossfadeMutationLock.lock()
         defer { crossfadeMutationLock.unlock() }
+        return isFadeArmedLocked()
+    }
+
+    private func isFadeArmedLocked() -> Bool {
         return scheduledCrossfade != nil || crossfadeContext != nil
     }
 
-    /// The standby engine holds the song at `index`, ready at its start and silent.
+    /// The standby engine holds the song at `index`, ready at its start, paused and silent.
     private func seamlessTargetReady(_ index: Int) -> Bool {
         return standbyEngineIndex == index &&
             standbyEngine.state == .ready &&
             standbyEngine.isReady &&
+            standbyEngine.timeControlStatus == .paused &&
             standbyEngine.currentTime <= Self.preparedPositionToleranceSeconds
     }
 
-    private func runSeamlessAdvance(_ armed: (runId: Int, fromIndex: Int, toIndex: Int), outgoing: IOSCrossfadeEngine) {
+    /// Hands the sound over to the preloaded standby. Returns false (and changes nothing) when the
+    /// advance no longer holds. The check and the engine swap are done under the mutation lock,
+    /// as a fade's end and `promotePreparedStandby` do, so a command arriving on the admission
+    /// queue cannot slip between them.
+    @discardableResult
+    private func runSeamlessAdvance(_ armed: (runId: Int, fromIndex: Int, toIndex: Int), outgoing: IOSCrossfadeEngine) -> Bool {
+        crossfadeMutationLock.lock()
         guard let current = seamlessAdvance,
               current.runId == armed.runId, current.fromIndex == armed.fromIndex, current.toIndex == armed.toIndex,
               runId == armed.runId,
@@ -2068,24 +2101,37 @@ final class IOSPlaybackOrchestrator {
               activeEngine === outgoing,
               state == .playingSingle,
               playWhenReady,
-              !isFadeArmed(),
+              !isFadeArmedLocked(),
               seamlessTargetReady(armed.toIndex) else {
-            IOSPlaybackLog.log("seamless advance dropped from=\(armed.fromIndex)")
             seamlessAdvance = nil
-            return
+            crossfadeMutationLock.unlock()
+            IOSPlaybackLog.log("seamless advance dropped from=\(armed.fromIndex)")
+            return false
         }
         seamlessAdvance = nil
         let lastTrack = currentTrack
         let lastPosition = outgoing.currentTime
         let incoming = standbyEngine
         incoming.setVolume(volume)
-        incoming.play(rate: rate)
+        incoming.play(rate: rate) { [weak self] result in
+            // The lock screen shows the rate once the new song really plays (as loadIndex does).
+            if case .failure(let error) = result {
+                IOSPlaybackLog.log("seamless advance start slow or failed error=\(error.localizedDescription)")
+            }
+            self?.refreshNowPlaying()
+        }
         activeEngine = incoming
         standbyEngine = outgoing
         activeEngineIndex = armed.toIndex
         standbyEngineIndex = nil
         currentIndex = armed.toIndex
+        // Leftovers of a fade prepared for this end would stop the maintenance below from
+        // preloading the song after next (it waits for them to clear), as at a fade's end.
+        preparedFromIndex = nil
+        preparedToIndex = nil
+        preparedSeekTo = 0
         checkpoint(position: 0, reason: "seamless_advance", force: true)
+        crossfadeMutationLock.unlock()
         IOSPlaybackLog.log("seamless advance started to=\(armed.toIndex) outgoingPosition=\(lastPosition) outgoingDuration=\(outgoing.duration)")
         delegate?.playbackOrchestrator(
             self,
@@ -2099,13 +2145,17 @@ final class IOSPlaybackOrchestrator {
         scheduleEndObserver()
         // The song that ends plays its last ms on the standby engine, which is reset and loads the
         // song after next later, as after a fade.
-        schedulePostCrossfadeStandbyMaintenance(afterCrossfadeDurationMs: seamlessStartLeadMs())
+        schedulePostCrossfadeStandbyMaintenance(afterCrossfadeDurationMs: Int(seamlessLeadSeconds() * 1000))
+        return true
     }
 
     /// Left of the song when the end observer arms the seamless advance: more than its period.
     static let seamlessLookaheadSeconds = 1.0
+    /// Highest lead taken from `seamlessStartLeadMs`: half the lookahead, so the start point is
+    /// still ahead of the playhead when the advance is armed. Same bound on Android.
+    static let seamlessLeadMaxMs = 500
 
-    private func scheduleEndObserver() {
+    private func scheduleEndObserver(afterSeconds delay: Double = 0.5) {
         endObserverWorkItem?.cancel()
         guard playWhenReady else { return }
         let workItem = DispatchWorkItem { [weak self] in
@@ -2113,7 +2163,7 @@ final class IOSPlaybackOrchestrator {
             self.observeEnd()
         }
         endObserverWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500), execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(max(0.01, delay) * 1000)), execute: workItem)
     }
 
     private func observeEnd() {
@@ -2140,18 +2190,27 @@ final class IOSPlaybackOrchestrator {
             return
         }
         let total = duration
+        let wasArmed = seamlessAdvance != nil
         armSeamlessAdvanceIfDue()
+        // The advance may have run at once (little left when armed): the end checks follow it.
+        guard hasCurrentItem, state == .playingSingle || state == .preloadingNext else { return }
         // With a seamless advance armed, the song plays to its very end: the old early cut (0.15 s
-        // before the end) only moves on if the advance has not by then, once the engine stopped
-        // at the end of its item (AVPlayer pauses there; its last time may fall a little short).
+        // before the end) only applies with none, and an armed advance that the boundary missed
+        // (AVPlayer paused at the end of its item, whose last time may fall a little short) still
+        // hands over to the ready standby, with no reload, as Android does.
         let nearEnd = total > 0 && currentTime >= max(0, total - 0.15)
-        let endReached = seamlessAdvance == nil ? nearEnd : nearEnd && activeEngine.timeControlStatus == .paused
-        if endReached {
-            if seamlessAdvance != nil {
-                IOSPlaybackLog.log("seamless advance missed the end: load the next song")
+        if let armed = seamlessAdvance {
+            if nearEnd && activeEngine.timeControlStatus == .paused {
+                IOSPlaybackLog.log("seamless advance missed the boundary: hand over at the end")
                 activeEngine.clearBoundary()
-                seamlessAdvance = nil
+                if runSeamlessAdvance(armed, outgoing: activeEngine) { return }
+            } else {
+                if !wasArmed { return } // armSeamlessAdvanceIfDue scheduled the next check
+                scheduleEndObserver()
+                return
             }
+        }
+        if nearEnd {
             if let next = nextIndex(after: currentIndex) {
                 skip(to: next, initialTime: 0, reusePreparedStandby: false) { _ in }
             } else {
@@ -2342,6 +2401,9 @@ final class IOSPlaybackOrchestrator {
         standbyEngine.pause()
         standbyEngine.reset()
         standbyEngineIndex = nil
+        // A pending seamless advance belongs to the run that just ended (pause, seek, recovery).
+        seamlessAdvance = nil
+        activeEngine.clearBoundary()
         crossfadeMutationLock.unlock()
     }
 

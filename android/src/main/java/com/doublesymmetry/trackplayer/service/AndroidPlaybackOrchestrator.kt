@@ -560,6 +560,10 @@ internal class AndroidPlaybackOrchestrator private constructor(
     private fun cancelPlayStart(reason: String) {
         playStart?.cancel(reason)
         playStart = null
+        // Every command (pause, stop, skip, seek, fade, a backend swap) ends a pending seamless
+        // advance here, before it suspends anywhere, so the advance cannot swap engines under it.
+        seamlessJob?.cancel()
+        seamlessJob = null
     }
 
     /** Begins an operation, which cancels the one in progress and any natural advance's start. */
@@ -1479,16 +1483,21 @@ internal class AndroidPlaybackOrchestrator private constructor(
                 currentIndex == fromIndex &&
                 activeEngine === outgoing &&
                 activeCrossfadeCancellation == null &&
-                seamlessTargetReady(toIndex)
+                seamlessTargetReady(toIndex) &&
+                // A seek back (or a restart) that ended between two checks: not due any more.
+                outgoing.durationMs - outgoing.positionMs <= SEAMLESS_LOOKAHEAD_MS
             while (true) {
                 if (!stillDue()) {
                     androidXfadeLog("seamless advance dropped fromIndex=$fromIndex")
                     return@launch
                 }
                 val leftMs = outgoing.durationMs - outgoing.positionMs
-                val waitMs = leftMs - seamlessStartLeadMs()
+                val waitMs = leftMs - seamlessLeadMs()
                 if (waitMs <= 0L) break
-                delay(waitMs.coerceIn(SEAMLESS_CHECK_MIN_MS, SEAMLESS_CHECK_MAX_MS))
+                // Positions are media time, delay is wall time: at a higher rate the song moves on
+                // faster than the clock.
+                val wallMs = (waitMs / rate.coerceAtLeast(0.1f)).toLong()
+                delay(wallMs.coerceIn(SEAMLESS_CHECK_MIN_MS, SEAMLESS_CHECK_MAX_MS))
             }
             val incoming = standbyEngine
             val endedPositionMs = outgoing.positionMs
@@ -1499,6 +1508,11 @@ internal class AndroidPlaybackOrchestrator private constructor(
             preloadTargetIndex = null
             currentIndex = toIndex
             nowPlayingOverride = null
+            // Leftovers of a fade prepared for this end would be reused by the next fade, as a
+            // fade's own end clears them.
+            preparedCrossfadeFromIndex = null
+            preparedCrossfadeToIndex = null
+            preparedCrossfadeSeekToMs = 0L
             androidXfadeLog(
                 "seamless advance started toIndex=$toIndex outgoingPositionMs=$endedPositionMs " +
                     "outgoingDurationMs=${outgoing.durationMs} engine=${incoming.name}"
@@ -1508,11 +1522,14 @@ internal class AndroidPlaybackOrchestrator private constructor(
             setState(AndroidPlaybackOrchestratorState.PLAYING_SINGLE)
             // The song that ends plays its last ms on the standby engine, which is reset and
             // loads the song after next later, as after a fade.
-            schedulePostCrossfadeStandbyMaintenance(crossfadeDurationMs = seamlessStartLeadMs())
+            schedulePostCrossfadeStandbyMaintenance(crossfadeDurationMs = seamlessLeadMs())
         }
     }
 
-    /** The standby engine holds the song at [index], ready at its start and silent. */
+    /** The lead, kept below the lookahead so the start point is ahead when the advance is armed. */
+    private fun seamlessLeadMs(): Long = seamlessStartLeadMs().coerceIn(0L, SEAMLESS_LEAD_MAX_MS)
+
+    /** The standby engine holds the song at [index], ready at its start, paused and silent. */
     private fun seamlessTargetReady(index: Int): Boolean {
         val item = queue.getOrNull(index) ?: return false
         return standbyEngine.isPreparedFor(item) &&
@@ -1775,6 +1792,8 @@ internal class AndroidPlaybackOrchestrator private constructor(
 
         /** Left of the song when the monitor arms the seamless advance: more than one monitor look. */
         const val SEAMLESS_LOOKAHEAD_MS = 1000L
+        /** Highest lead taken from [seamlessStartLeadMs]: half the lookahead. Same bound on iOS. */
+        const val SEAMLESS_LEAD_MAX_MS = 500L
         private const val SEAMLESS_CHECK_MIN_MS = 5L
         private const val SEAMLESS_CHECK_MAX_MS = 50L
         const val PREVIOUS_RESTART_THRESHOLD_MS = 3000L
