@@ -17,6 +17,7 @@ import com.google.android.exoplayer2.audio.AudioAttributes
 import com.google.android.exoplayer2.source.DefaultMediaSourceFactory
 import com.google.android.exoplayer2.upstream.DefaultDataSource
 import com.google.android.exoplayer2.upstream.DefaultHttpDataSource
+import java.util.Locale
 import kotlinx.coroutines.delay
 import timber.log.Timber
 import kotlin.math.max
@@ -56,6 +57,12 @@ internal interface AndroidCrossfadeEnginePort {
     val playbackState: Int
     val currentVolume: Float
     val playerErrorMessage: String?
+    /**
+     * The failure's code in the form the standard player sends it to JS (`playback-error`), so
+     * the app reads the same code whichever player plays. Null while nothing failed. Test
+     * engines leave it null; the orchestrator then sends a generic code.
+     */
+    val playerErrorCode: String? get() = null
 
     fun isPreparedFor(item: TrackAudioItem): Boolean
     suspend fun prepare(
@@ -215,6 +222,16 @@ internal class AndroidCrossfadeEngine(
 
     override val playerErrorMessage: String?
         get() = player.playerError?.message
+
+    // KotlinAudio turns ExoPlayer's ERROR_CODE_IO_BAD_HTTP_STATUS into io-bad-http-status and
+    // MusicService adds "android-": the same text here, so an expired link reads the same on
+    // the standard player and on this one.
+    override val playerErrorCode: String?
+        get() = player.playerError?.errorCodeName
+            ?.removePrefix("ERROR_CODE_")
+            ?.lowercase(Locale.ROOT)
+            ?.replace('_', '-')
+            ?.let { "android-$it" }
 
     override suspend fun prepare(
         item: TrackAudioItem,

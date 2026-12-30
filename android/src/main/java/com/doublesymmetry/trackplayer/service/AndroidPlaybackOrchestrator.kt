@@ -163,6 +163,12 @@ internal class AndroidPlaybackOrchestrator private constructor(
     /** The last play start that failed: crossFade's error handling must not report it again. */
     private var playStartFailure: RejectionException? = null
 
+    /**
+     * The engine whose failure was last reported to JS ([reportActiveEngineFailure]); cleared
+     * by each new prepare, so a song that fails again after a reload is reported again.
+     */
+    private var reportedFailureEngine: AndroidCrossfadeEnginePort? = null
+
     var currentIndex: Int = -1
         private set
 
@@ -314,7 +320,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
                 } catch (error: Exception) {
                     androidXfadeLog("monitor error=${error.message}")
                 }
-                delay(250)
+                delay(MONITOR_EVERY_MS)
             }
         }
     }
@@ -445,6 +451,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
             activeEngine.reset()
             standbyEngine.reset()
             setState(AndroidPlaybackOrchestratorState.LOADING)
+            reportedFailureEngine = null
             activeEngine.prepare(item, 0L, timeoutMs = prepareTimeoutMs(), ticket = ticket)
             ticket.ensureActive()
             activeEngine.setVolume(if (playWhenReady) volume else 0f)
@@ -1141,6 +1148,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
             activeEngine.seekTo(positionMs, timeoutMs = prepareTimeoutMs(), ticket = ticket)
             ticket?.ensureActive()
         } else if (!reusesStandby) {
+            reportedFailureEngine = null
             activeEngine.prepare(queue[index], positionMs, timeoutMs = prepareTimeoutMs(), ticket = ticket)
             ticket?.ensureActive()
         }
@@ -1203,6 +1211,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
         val failed = reloadIfFailed && activeEngine.playerErrorMessage != null
         if (activeEngine.isPreparedFor(item) && !failed) return
         setState(AndroidPlaybackOrchestratorState.LOADING)
+        reportedFailureEngine = null
         activeEngine.prepare(item, positionMs, timeoutMs = prepareTimeoutMs(), ticket = ticket)
         ticket?.ensureActive()
     }
@@ -1414,6 +1423,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
     }
 
     private suspend fun monitorActiveEngine() {
+        if (reportActiveEngineFailure()) return
         if (state != AndroidPlaybackOrchestratorState.PLAYING_SINGLE || !playWhenReady) return
         if (activeEngine.playbackState != Player.STATE_ENDED) return
         val endedIndex = currentIndex
@@ -1425,6 +1435,42 @@ internal class AndroidPlaybackOrchestrator private constructor(
             setState(AndroidPlaybackOrchestratorState.ENDED)
             delegate.onQueueEnded(endedIndex, endedPosition)
         }
+    }
+
+    /**
+     * Tells JS once (`playback-error`) that the current song's player failed: a link that expired
+     * (a 30 s preview's, DJE-304), a server error, a file it cannot read. The standard player
+     * (KotlinAudio) reports these from ExoPlayer at once; this one used to say nothing, so the app
+     * never asked for a new link and the fan heard silence until the stall watchdog stopped it.
+     *
+     * Why from the monitor: a failure can come from a command's load (skip, play, load), the
+     * natural advance to the next song (no command, nobody to reject to), the wait of an armed
+     * fade, or a song failing mid-play. The engine keeps its ExoPlayer error until it is prepared
+     * again or reset, so one look every [MONITOR_EVERY_MS] sees all of them, with one report each.
+     *
+     * A song that was loading or playing stops in ERROR and the queue stops there, as on the
+     * standard player (ExoPlayer stops on an error); a play loads the song again
+     * ([ensureActivePrepared] with reloadIfFailed), a skip loads another. A paused song stays
+     * paused: a failed play start ends paused, as on iOS ([awaitPlaybackStart]), whichever of
+     * the two runs first. A fade being armed or under way is left alone: it
+     * owns its states, may still move on to the next song (a failed outgoing song is not loaded
+     * again), and fails by itself otherwise; the failure, if it is still there, is reported once
+     * the fade is over. Answers whether the active engine is in error (the monitor then stops).
+     */
+    private fun reportActiveEngineFailure(): Boolean {
+        val message = activeEngine.playerErrorMessage
+        if (message == null) {
+            reportedFailureEngine = null
+            return false
+        }
+        if (reportedFailureEngine === activeEngine) return true
+        if (activeCrossfadeCancellation != null || state in FADE_STATES) return true
+        reportedFailureEngine = activeEngine
+        if (currentIndex !in queue.indices) return true
+        androidXfadeLog("active engine failed index=$currentIndex engine=${activeEngine.name} error=$message")
+        if (state in FAILS_TO_ERROR_STATES) setState(AndroidPlaybackOrchestratorState.ERROR)
+        delegate.onPlaybackError(activeEngine.playerErrorCode ?: GENERIC_ENGINE_ERROR_CODE, message)
+        return true
     }
 
     /**
@@ -1612,6 +1658,24 @@ internal class AndroidPlaybackOrchestrator private constructor(
             // Tests run on virtual time: a frozen clock keeps their ramps on counted ticks.
             it.monotonicClockMs = { 0L }
         }
+
+        /** How often the monitor looks at the active engine (song end, failure). */
+        private const val MONITOR_EVERY_MS = 250L
+        /** A failure's code when the engine gives none (test engines). */
+        const val GENERIC_ENGINE_ERROR_CODE = "crossfade_engine_error"
+        /** The states a failure of the current song turns into ERROR (reportActiveEngineFailure). */
+        private val FAILS_TO_ERROR_STATES = setOf(
+            AndroidPlaybackOrchestratorState.LOADING,
+            AndroidPlaybackOrchestratorState.PLAYING_SINGLE,
+            AndroidPlaybackOrchestratorState.PRELOADING_NEXT,
+            AndroidPlaybackOrchestratorState.SEEKING,
+            AndroidPlaybackOrchestratorState.SKIPPING
+        )
+        /** A fade under way owns its states (see reportActiveEngineFailure). */
+        private val FADE_STATES = setOf(
+            AndroidPlaybackOrchestratorState.CROSSFADING,
+            AndroidPlaybackOrchestratorState.PAUSED_DURING_CROSSFADE
+        )
 
         /** States where iOS's play waits for nothing (it resolves at once). */
         private val PLAY_ALREADY_UNDER_WAY = setOf(

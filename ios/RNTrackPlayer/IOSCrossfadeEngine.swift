@@ -110,6 +110,10 @@ final class IOSCrossfadeEngine {
     private var generation = 0
     private let name: String
     private(set) var state: IOSCrossfadeEngineState = .idle
+    /// The source failure of the current load (the asset is not playable, the item failed), kept
+    /// until the next load or reset. A timeout or a cancelled seek is not one: Android's engine
+    /// keeps only ExoPlayer's own error too.
+    private var loadFailure: Error?
 
     init(name: String = "engine") {
         self.name = name
@@ -163,6 +167,23 @@ final class IOSCrossfadeEngine {
         return player.currentItem?.status == .readyToPlay
     }
 
+    /// Why the song this engine holds cannot play: a load that failed (an expired link answers
+    /// 403, DJE-304), or an item that failed later, mid-play (its status observation ends once the
+    /// item is ready, so the status is read here). Nil while nothing failed. The orchestrator
+    /// reports it to JS once per load ([failureLoad]), as the standard player does.
+    var failure: Error? {
+        if let loadFailure { return loadFailure }
+        guard let item = player.currentItem, item.status == .failed else { return nil }
+        return item.error ?? NSError(
+            domain: "RNTP-Crossfade",
+            code: 4,
+            userInfo: [NSLocalizedDescriptionKey: "Crossfade engine item failed."]
+        )
+    }
+
+    /// Changes at every load and reset: tells one failure from the next one of the same engine.
+    var failureLoad: Int { generation }
+
     /// The current item's forward buffer (s), nil without an item: the start buffer while it
     /// loads, then `playingForwardBufferSeconds` once ready. Read by tests of the start rule.
     var forwardBufferSeconds: Double? {
@@ -215,12 +236,14 @@ final class IOSCrossfadeEngine {
                 let status = asset.statusOfValue(forKey: "playable", error: &assetError)
                 guard status == .loaded, asset.isPlayable else {
                     self.state = .failed
-                    IOSPlaybackLog.log("\(self.name) prepare failed playable status=\(status.rawValue)")
-                    completion(.failure(assetError ?? NSError(
+                    let failure: Error = assetError ?? NSError(
                         domain: "RNTP-Crossfade",
                         code: 1,
                         userInfo: [NSLocalizedDescriptionKey: "Crossfade asset is not playable."]
-                    )))
+                    )
+                    self.loadFailure = failure
+                    IOSPlaybackLog.log("\(self.name) prepare failed playable status=\(status.rawValue)")
+                    completion(.failure(failure))
                     return
                 }
 
@@ -368,6 +391,7 @@ final class IOSCrossfadeEngine {
     func reset() {
         IOSPlaybackLog.log("\(name) reset")
         generation += 1
+        loadFailure = nil
         itemStatusObservation?.invalidate()
         itemStatusObservation = nil
         timeControlObservation?.invalidate()
@@ -424,6 +448,7 @@ final class IOSCrossfadeEngine {
                     finish(.success(()))
                 case .failed:
                     self.state = .failed
+                    self.loadFailure = observedItem.error
                     IOSPlaybackLog.log("\(self.name) item failed error=\(observedItem.error?.localizedDescription ?? "unknown")")
                     finish(.failure(observedItem.error ?? NSError(
                         domain: "RNTP-Crossfade",

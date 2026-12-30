@@ -2263,6 +2263,19 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
 
     // MARK: - IOSPlaybackOrchestratorDelegate
 
+    /// The crossfade player's song cannot play: the same `playback-error` as the standard player
+    /// (handleAudioPlayerFailed), with a code and a message as Android sends, so the app renews an
+    /// expired link whichever player plays.
+    func playbackOrchestrator(_ orchestrator: IOSPlaybackOrchestrator, didFailPlayback code: String, message: String) {
+        guard playbackBackendAuthority.isAuthoritative(.pingPong, identity: orchestrator),
+              orchestrator === playbackOrchestrator else { return }
+        emit(event: EventType.PlaybackError, body: [
+            "code": code,
+            "message": message,
+            "error": message
+        ])
+    }
+
     func playbackOrchestrator(_ orchestrator: IOSPlaybackOrchestrator, didChangePlayWhenReady playWhenReady: Bool) {
         guard playbackBackendAuthority.isAuthoritative(.pingPong, identity: orchestrator),
               orchestrator === playbackOrchestrator else { return }

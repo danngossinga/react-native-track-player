@@ -41,6 +41,9 @@ protocol IOSPlaybackOrchestratorDelegate: AnyObject {
         errorCode: String?
     )
     func playbackOrchestratorDidUpdateNowPlaying(_ orchestrator: IOSPlaybackOrchestrator)
+    /// The current song cannot play (its link expired, the server failed, the file is unreadable):
+    /// sent once per load, as the standard player's `playback-error` (see reportActiveFailure).
+    func playbackOrchestrator(_ orchestrator: IOSPlaybackOrchestrator, didFailPlayback code: String, message: String)
     /// playWhenReady changed, with or without a state change (for example `play()` on an empty
     /// queue sets it and stays idle): JS's play/pause state follows this, not only the state.
     func playbackOrchestrator(_ orchestrator: IOSPlaybackOrchestrator, didChangePlayWhenReady playWhenReady: Bool)
@@ -48,6 +51,7 @@ protocol IOSPlaybackOrchestratorDelegate: AnyObject {
 
 extension IOSPlaybackOrchestratorDelegate {
     func playbackOrchestrator(_ orchestrator: IOSPlaybackOrchestrator, didChangePlayWhenReady playWhenReady: Bool) {}
+    func playbackOrchestrator(_ orchestrator: IOSPlaybackOrchestrator, didFailPlayback code: String, message: String) {}
 }
 
 private final class IOSCrossfadeContext {
@@ -200,6 +204,9 @@ final class IOSPlaybackOrchestrator {
     /// before the first sound (time to sound, 2026-12-06). Any other paused state keeps the
     /// reload that recovers an item left stale by a lock-screen pause (ce5fbe7).
     private var freshlyPreparedRunId: Int?
+    /// The engine and load whose failure was last reported (reportActiveFailure): one report per
+    /// failed load, and a load that fails again after a reload is reported again.
+    private var reportedFailure: (engine: ObjectIdentifier, load: Int)?
     /// How far the prepared item may sit from the resume position and still be started as it
     /// is; Android's `PREPARED_POSITION_TOLERANCE_MS` (same value).
     private static let preparedPositionToleranceSeconds: Double = 0.25
@@ -756,6 +763,7 @@ final class IOSPlaybackOrchestrator {
                 self.operationRegistry.performAfterCurrentMutation {
                     self.emitStateIfNeeded()
                     self.refreshNowPlaying()
+                    self.reportActiveFailure()
                 }
             }) else { return }
             completionGate.resolve(result)
@@ -1319,6 +1327,7 @@ final class IOSPlaybackOrchestrator {
                     self.operationRegistry.performAfterCurrentMutation {
                         self.emitStateIfNeeded()
                         self.refreshNowPlaying()
+                        self.reportActiveFailure()
                     }
                 }) else { return }
                 completionGate.resolve(.failure(error))
@@ -1963,6 +1972,25 @@ final class IOSPlaybackOrchestrator {
         return queue.indices.contains(next) ? next : nil
     }
 
+    /// Tells JS once (`playback-error`) why the current song cannot play: a link that expired (a
+    /// 30 s preview's, DJE-304), a server error, an unreadable file. The standard player
+    /// (SwiftAudioEx) reports these; this one used to change its state to error and say nothing,
+    /// so the app never asked for a new link (Dan 2026-12-30: one player for every mode). Called
+    /// where the state becomes error (a failed load, natural advance included, or seek) and by
+    /// the end observer for a song that fails mid-play. Only source failures are reported (see
+    /// IOSCrossfadeEngine.failure): a timeout is not one, as on Android.
+    private func reportActiveFailure() {
+        guard let failure = activeEngine.failure else { return }
+        let key = (engine: ObjectIdentifier(activeEngine), load: activeEngine.failureLoad)
+        if let reported = reportedFailure, reported.engine == key.engine, reported.load == key.load { return }
+        reportedFailure = key
+        IOSPlaybackLog.log("active engine failed index=\(currentIndex) error=\(failure.localizedDescription)")
+        delegate?.playbackOrchestrator(self, didFailPlayback: Self.engineFailureCode, message: failure.localizedDescription)
+    }
+
+    /// The code of [reportActiveFailure]'s event, as Android's when its engine gives none.
+    static let engineFailureCode = "crossfade_engine_error"
+
     private func scheduleEndObserver() {
         endObserverWorkItem?.cancel()
         guard playWhenReady else { return }
@@ -1976,6 +2004,15 @@ final class IOSPlaybackOrchestrator {
 
     private func observeEnd() {
         guard playWhenReady, (state == .playingSingle || state == .preloadingNext), hasCurrentItem else { return }
+        // A song that fails mid-play (its item fails once it was ready) stops in error and is
+        // reported, as on the standard player and on Android (reportActiveEngineFailure).
+        if activeEngine.failure != nil {
+            state = .error
+            emitStateIfNeeded()
+            refreshNowPlaying()
+            reportActiveFailure()
+            return
+        }
         let total = duration
         if total > 0 && currentTime >= max(0, total - 0.15) {
             if let next = nextIndex(after: currentIndex) {

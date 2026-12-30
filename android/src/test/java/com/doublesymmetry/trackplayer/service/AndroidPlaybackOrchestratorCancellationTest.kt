@@ -213,6 +213,85 @@ class AndroidPlaybackOrchestratorCancellationTest {
         }
     }
 
+    // DJE-304 / one player for every mode (Dan 2026-12-30): the crossfade player said nothing when
+    // the playing song failed (an expired preview link), so the app never asked for a new one.
+    @Test
+    fun aSongFailingWhilePlayingIsReportedOnceAndPutsThePlayerInError() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(backgroundScope, delegate, engineA, engineB)
+        try {
+            orchestrator.setQueue(testItems(2))
+            orchestrator.play()
+            assertTrue(delegate.playbackErrors.isEmpty())
+
+            engineA.playerErrorMessage = "Response code: 403"
+            advanceTimeBy(300L)
+            runCurrent()
+
+            assertEquals(listOf(AndroidPlaybackOrchestrator.GENERIC_ENGINE_ERROR_CODE to "Response code: 403"), delegate.playbackErrors)
+            assertEquals(AndroidPlaybackOrchestratorState.ERROR, orchestrator.state)
+            assertEquals(AudioPlayerState.ERROR, delegate.playbackStates.last())
+
+            advanceTimeBy(2_000L)
+            runCurrent()
+            assertEquals(1, delegate.playbackErrors.size)
+        } finally {
+            orchestrator.release()
+        }
+    }
+
+    @Test
+    fun aSongThatFailsAgainAfterAReloadIsReportedAgain() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(backgroundScope, delegate, engineA, engineB)
+        try {
+            orchestrator.setQueue(testItems(2))
+            orchestrator.play()
+            engineA.playerErrorMessage = "Response code: 403"
+            advanceTimeBy(300L)
+            runCurrent()
+
+            // The play loads the song again; it fails again within the same monitor tick.
+            orchestrator.play()
+            engineA.playerErrorMessage = "Response code: 403"
+            advanceTimeBy(300L)
+            runCurrent()
+
+            assertEquals(2, delegate.playbackErrors.size)
+        } finally {
+            orchestrator.release()
+        }
+    }
+
+    @Test
+    fun aSkipWhoseSongFailsToLoadIsReportedWithTheEngineCode() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(backgroundScope, delegate, engineA, engineB)
+        try {
+            orchestrator.setQueue(testItems(3))
+            orchestrator.play()
+            engineA.failNextPrepare = "android-io-bad-http-status" to "Response code: 410"
+            engineB.failNextPrepare = "android-io-bad-http-status" to "Response code: 410"
+
+            val failure = runCatching { orchestrator.skip(2) }.exceptionOrNull()
+            advanceTimeBy(300L)
+            runCurrent()
+
+            assertTrue(failure is RejectionException)
+            assertEquals(2, orchestrator.currentIndex)
+            assertEquals(listOf("android-io-bad-http-status" to "Response code: 410"), delegate.playbackErrors)
+            assertEquals(AndroidPlaybackOrchestratorState.ERROR, orchestrator.state)
+        } finally {
+            orchestrator.release()
+        }
+    }
+
     @Test
     fun replacingQueueWithoutStableCurrentIdentityStopsAndClearsActiveTrack() = runTest {
         val engineA = FakeCrossfadeEngine("engineA")
@@ -1242,6 +1321,9 @@ class AndroidPlaybackOrchestratorCancellationTest {
             get() = volume
         /** A test sets it to act as an ExoPlayer that failed; a new prepare clears it. */
         override var playerErrorMessage: String? = null
+        override var playerErrorCode: String? = null
+        /** A test sets it (code to message) to make the next prepare fail as ExoPlayer would. */
+        var failNextPrepare: Pair<String, String>? = null
 
         // By address, as the real engine compares its track key (the app's id, else the address):
         // a relabelled item of the same song is still the prepared one.
@@ -1277,10 +1359,18 @@ class AndroidPlaybackOrchestratorCancellationTest {
                     }
                 }
             }
+            playerErrorCode = null
+            playerErrorMessage = null
+            failNextPrepare?.let { (code, message) ->
+                failNextPrepare = null
+                ready = false
+                playerErrorCode = code
+                playerErrorMessage = message
+                throw RejectionException(message, "crossfade_engine_error")
+            }
             preparedItem = item
             position = positionMs
             ready = true
-            playerErrorMessage = null
         }
 
         override val isPlaying: Boolean get() = ready

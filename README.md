@@ -99,6 +99,13 @@ Added fork surface:
   has not started (the music plays on), so it can be armed again, for example
   with a new length; resolves whether one was cancelled.
 - `playback-crossfade-state` reports sanitized native crossfade state.
+- `playback-error` is sent by the crossfade path too, once per failed load,
+  when the current song cannot play (expired link, server error, unreadable
+  file), on load, natural advance, seek or mid-play, and the state becomes
+  `error`, as on the standard path. Android's code is the standard path's
+  (`android-io-bad-http-status`...); iOS sends `crossfade_engine_error` with
+  the system's message. A timeout is not reported (the stall watchdog stops a
+  silent play). A song failing during a fade is reported once the fade ends.
 
 Current validated scope:
 

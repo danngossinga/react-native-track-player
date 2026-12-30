@@ -18,7 +18,6 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Test
 
 /**
@@ -150,6 +149,11 @@ class PlayStartWaitTest {
         assertEquals(AndroidPlaybackOrchestratorState.PAUSED, rig.orchestrator.state)
         assertFalse(rig.orchestrator.playWhenReady)
         assertFalse(rig.a.playWhenReady)
+        // The failure itself is told to JS once (an expired link gets renewed), as on the
+        // standard player.
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(listOf(AndroidPlaybackOrchestrator.GENERIC_ENGINE_ERROR_CODE to "no network"), rig.delegate.errors)
         rig.orchestrator.release()
     }
 
@@ -696,13 +700,16 @@ class PlayStartWaitTest {
             advanceTimeBy(9_000L)
             assertEquals("crossfade_play_start_timeout", this@runTest.code(fade))
         }
-        // Not left loading, which would stop the move to the next song at the end of this one.
-        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        // Not left loading by the fade. Once the fade is over, the song's own failure is
+        // reported and the player stops in error, as the standard player does (Dan 2026-12-30:
+        // one player for every mode); before, it stayed "playing" in silence.
+        assertEquals(AndroidPlaybackOrchestratorState.ERROR, rig.orchestrator.state)
+        assertEquals(listOf(AndroidPlaybackOrchestrator.GENERIC_ENGINE_ERROR_CODE to "no network"), rig.delegate.errors)
+        // A play loads the song again and it plays on.
         rig.a.error = null
-        rig.a.ended = true
-        advanceTimeBy(1_000L)
+        rig.orchestrator.play()
         runCurrent()
-        assertEquals(1, rig.orchestrator.currentIndex)
+        assertEquals(0, rig.orchestrator.currentIndex)
         assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
         rig.orchestrator.release()
     }
@@ -950,7 +957,9 @@ class PlayStartWaitTest {
             state: String, fromIndex: Int, toIndex: Int, elapsedMs: Int?, fromVolume: Float?, toVolume: Float?, errorCode: String?
         ) { crossfades += state to errorCode }
         override fun onNowPlayingChanged(index: Int) = Unit
-        override fun onPlaybackError(code: String, message: String?) = fail("No playback error event on iOS: $code")
+        /** Failures of the playing song reported to JS (reportActiveEngineFailure). */
+        val errors = mutableListOf<Pair<String, String?>>()
+        override fun onPlaybackError(code: String, message: String?) { errors += code to message }
         override fun onSnapshotChanged(snapshot: AndroidPlaybackSnapshot) { lastTitle = snapshot.currentItem?.title }
     }
 
