@@ -18,6 +18,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 /**
@@ -135,6 +136,7 @@ class PlayStartWaitTest {
     @Test
     fun aPlayerErrorDuringTheWaitFailsAtOnce() = runTest {
         val rig = Rig(this)
+        rig.delegate.errorsExpected = true
         rig.pausedOnFirstTrack()
         rig.a.starts = false
         supervisorScope {
@@ -688,30 +690,121 @@ class PlayStartWaitTest {
     }
 
     @Test
-    fun aFadeFromAFailedSongWhoseNextSongNeverPlaysLeavesTheStateAlone() = runTest {
+    fun aFadeFromAFailedSongWhoseNextSongNeverPlaysEndsInErrorNotLoading() = runTest {
         val rig = Rig(this)
+        rig.delegate.errorsExpected = true
         rig.orchestrator.setQueue(rig.items(3))
         rig.orchestrator.play()
         runCurrent()
         rig.a.error = "no network"
         rig.b.starts = false
+        rig.delegate.reset()
         supervisorScope {
             val fade = async { rig.orchestrator.crossFade(1_000.0, 20.0, 1.0, 0.0) }
             advanceTimeBy(9_000L)
             assertEquals("crossfade_play_start_timeout", this@runTest.code(fade))
         }
+        // The fade never leaves the player loading, which would stop it for good.
+        assertFalse(rig.delegate.states.contains(AudioPlayerState.LOADING))
         // Not left loading by the fade. Once the fade is over, the song's own failure is
         // reported and the player stops in error, as the standard player does (Dan 2026-12-30:
         // one player for every mode); before, it stayed "playing" in silence.
         assertEquals(AndroidPlaybackOrchestratorState.ERROR, rig.orchestrator.state)
         assertEquals(listOf(AndroidPlaybackOrchestrator.GENERIC_ENGINE_ERROR_CODE to "no network"), rig.delegate.errors)
-        // A play loads the song again and it plays on.
-        rig.a.error = null
+        // A play loads the failed song again (the engine's error stays set until then) and it
+        // plays on.
+        val loadsOnA = rig.a.prepares
+        rig.a.clearErrorOnPrepare = true
         rig.orchestrator.play()
         runCurrent()
+        assertEquals(loadsOnA + 1, rig.a.prepares)
         assertEquals(0, rig.orchestrator.currentIndex)
         assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
         rig.orchestrator.release()
+    }
+
+    // One player for every mode (Dan 2026-12-30): the crossfade player now reports a song that
+    // cannot play, as the standard player does, from every path.
+    @Test
+    fun aNaturalAdvanceIntoASongThatFailsReportsItAsTheCurrentSong() = runTest {
+        val rig = Rig(this)
+        rig.delegate.errorsExpected = true
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        rig.a.failNextPrepare = "Response code: 403"
+        rig.b.failNextPrepare = "Response code: 403"
+        rig.a.ended = true
+        advanceTimeBy(1_000L)
+        runCurrent()
+        // The failing song is the current one, so the app renews its link, not the ended one's.
+        assertEquals(1, rig.orchestrator.currentIndex)
+        assertEquals(AndroidPlaybackOrchestratorState.ERROR, rig.orchestrator.state)
+        assertEquals(listOf(AndroidPlaybackOrchestrator.GENERIC_ENGINE_ERROR_CODE to "Response code: 403"), rig.delegate.errors)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aSeekOnASongThatFailedEndsInErrorAgainWithoutASecondReport() = runTest {
+        val rig = Rig(this)
+        rig.delegate.errorsExpected = true
+        rig.orchestrator.setQueue(rig.items(2))
+        rig.orchestrator.play()
+        runCurrent()
+        rig.a.error = "Response code: 403"
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(AndroidPlaybackOrchestratorState.ERROR, rig.orchestrator.state)
+
+        rig.orchestrator.seekTo(10_000L)
+        advanceTimeBy(300L)
+        runCurrent()
+
+        assertEquals(AndroidPlaybackOrchestratorState.ERROR, rig.orchestrator.state)
+        assertEquals(1, rig.delegate.errors.size)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aSongFailingWhilePausedIsReportedAndStaysPaused() = runTest {
+        val rig = Rig(this)
+        rig.delegate.errorsExpected = true
+        rig.pausedOnFirstTrack()
+        rig.a.error = "Response code: 403"
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(AndroidPlaybackOrchestratorState.PAUSED, rig.orchestrator.state)
+        assertEquals(1, rig.delegate.errors.size)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun aSongFailingDuringAnArmedFadeEndsTheFadeInErrorAndIsReportedOnce() = runTest {
+        val rig = Rig(this)
+        rig.delegate.errorsExpected = true
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        rig.delegate.reset()
+        supervisorScope {
+            // Armed for a position the song never reaches here (the fake's position stands still).
+            val fade = async { rig.orchestrator.crossFade(8_000.0, 20.0, 1.0, 50_000.0) }
+            advanceTimeBy(1_000L)
+            rig.a.error = "Response code: 403"
+            advanceTimeBy(1_000L)
+            runCurrent()
+            assertEquals("crossfade_engine_error", this@runTest.code(fade))
+        }
+        assertEquals(listOf("error" to "crossfade_engine_error"), rig.delegate.crossfades.filter { it.first != "scheduled" && it.first != "preparing" })
+        assertEquals(AndroidPlaybackOrchestratorState.ERROR, rig.orchestrator.state)
+        assertEquals(1, rig.delegate.errors.size)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun anExoPlayerErrorCodeReadsAsTheStandardPlayerSendsIt() {
+        assertEquals("android-io-bad-http-status", playbackErrorCode("ERROR_CODE_IO_BAD_HTTP_STATUS"))
+        assertEquals("android-unspecified", playbackErrorCode("ERROR_CODE_UNSPECIFIED"))
     }
 
     // Time to sound (2026-12-07): a tap on the next song, already preloaded on the standby
@@ -881,6 +974,10 @@ class PlayStartWaitTest {
         var ended = false
         var error: String? = null
         var failed = false
+        /** The next load fails with this error, as ExoPlayer does on an expired link. */
+        var failNextPrepare: String? = null
+        /** A load clears the error, as a real engine's does (off: tests keep a set error). */
+        var clearErrorOnPrepare = false
         /** How many times this player loaded a song. */
         var prepares = 0
 
@@ -906,6 +1003,12 @@ class PlayStartWaitTest {
             playWhenReady = false
             preparedItem = item
             position = positionMs
+            if (clearErrorOnPrepare) error = null
+            failNextPrepare?.let { message ->
+                failNextPrepare = null
+                error = message
+                throw RejectionException(message, "crossfade_engine_error")
+            }
         }
         override fun play(rate: Float) { playWhenReady = true }
         override suspend fun awaitPlaying(timeoutMs: Long, ticket: PlaybackOperationTicket) {
@@ -959,7 +1062,15 @@ class PlayStartWaitTest {
         override fun onNowPlayingChanged(index: Int) = Unit
         /** Failures of the playing song reported to JS (reportActiveEngineFailure). */
         val errors = mutableListOf<Pair<String, String?>>()
-        override fun onPlaybackError(code: String, message: String?) { errors += code to message }
+        /**
+         * Off by default: a timeout, a cancellation or a lost focus is not a failure of the song
+         * and sends no playback-error. A test of a song that fails turns it on.
+         */
+        var errorsExpected = false
+        override fun onPlaybackError(code: String, message: String?) {
+            if (!errorsExpected) fail("Unexpected playback error: $code")
+            errors += code to message
+        }
         override fun onSnapshotChanged(snapshot: AndroidPlaybackSnapshot) { lastTitle = snapshot.currentItem?.title }
     }
 

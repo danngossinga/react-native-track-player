@@ -42,7 +42,7 @@ protocol IOSPlaybackOrchestratorDelegate: AnyObject {
     )
     func playbackOrchestratorDidUpdateNowPlaying(_ orchestrator: IOSPlaybackOrchestrator)
     /// The current song cannot play (its link expired, the server failed, the file is unreadable):
-    /// sent once per load, as the standard player's `playback-error` (see reportActiveFailure).
+    /// sent once per load, as the standard player's `playback-error` (see `reportActiveFailure`).
     func playbackOrchestrator(_ orchestrator: IOSPlaybackOrchestrator, didFailPlayback code: String, message: String)
     /// playWhenReady changed, with or without a state change (for example `play()` on an empty
     /// queue sets it and stays idle): JS's play/pause state follows this, not only the state.
@@ -1289,6 +1289,10 @@ final class IOSPlaybackOrchestrator {
                                             }
                                             self.emitStateIfNeeded()
                                             self.refreshNowPlaying()
+                                            // A start that failed because the song failed (not a
+                                            // timeout) is reported; it still ends paused, as on
+                                            // Android (awaitPlaybackStart).
+                                            if case .failure = playResult { self.reportActiveFailure() }
                                         }
                                     }) else { return }
                                     completionGate.resolve(playResult)
@@ -1323,8 +1327,23 @@ final class IOSPlaybackOrchestrator {
                 completionGate.resolve(.success(()))
             case .failure(let error):
                 guard self.operationRegistry.complete(ticket, perform: {
+                    // A song whose source failed becomes the current one, as on Android
+                    // (startTrackAt moves the index before the load): the report then names the
+                    // song that cannot play, so the app renews its link, and a play retries it
+                    // rather than the song before. A timeout keeps the index as before.
+                    let sourceFailed = self.activeEngine.failure != nil && index != self.currentIndex
+                    if sourceFailed { self.currentIndex = index }
                     self.state = .error
                     self.operationRegistry.performAfterCurrentMutation {
+                        if sourceFailed {
+                            self.delegate?.playbackOrchestrator(
+                                self,
+                                didChangeActiveTrack: index,
+                                lastIndex: lastIndex,
+                                lastTrack: lastTrack,
+                                lastPosition: lastPosition
+                            )
+                        }
                         self.emitStateIfNeeded()
                         self.refreshNowPlaying()
                         self.reportActiveFailure()
@@ -1988,7 +2007,7 @@ final class IOSPlaybackOrchestrator {
         delegate?.playbackOrchestrator(self, didFailPlayback: Self.engineFailureCode, message: failure.localizedDescription)
     }
 
-    /// The code of [reportActiveFailure]'s event, as Android's when its engine gives none.
+    /// The code of `reportActiveFailure`'s event, as Android's when its engine gives none.
     static let engineFailureCode = "crossfade_engine_error"
 
     private func scheduleEndObserver() {
@@ -2007,6 +2026,9 @@ final class IOSPlaybackOrchestrator {
         // A song that fails mid-play (its item fails once it was ready) stops in error and is
         // reported, as on the standard player and on Android (reportActiveEngineFailure).
         if activeEngine.failure != nil {
+            // An armed fade waits for a position the dead song never reaches: it ends in error
+            // first, as Android's armed wait does (delayChecked), then the song is reported.
+            cancelScheduledCrossfade(reason: "crossfade_engine_error", eventState: "error")
             state = .error
             emitStateIfNeeded()
             refreshNowPlaying()
@@ -2229,8 +2251,10 @@ final class IOSPlaybackOrchestrator {
     /// music plays on, untouched. The fade's caller then arms a new one, for example with a new
     /// length the listener just chose. Same as what a seek does to it, without the seek. A fade
     /// already under way is left to finish. Answers whether a scheduled fade was cancelled.
+    /// `eventState`: the fade's terminal event, `cancelled`, or `error` when the song it fades
+    /// from failed (observeEnd).
     @discardableResult
-    func cancelScheduledCrossfade(reason: String) -> Bool {
+    func cancelScheduledCrossfade(reason: String, eventState: String = "cancelled") -> Bool {
         let error = makeError(
             "crossfade_cancelled",
             "Crossfade was cancelled by \(reason)."
@@ -2254,7 +2278,7 @@ final class IOSPlaybackOrchestrator {
         scheduledStartWorkItem = nil
         crossfadeEventGeneration &+= 1
         enqueueCrossfadeEventLocked(
-            "cancelled",
+            eventState,
             fromIndex: scheduled.fromIndex,
             toIndex: scheduled.toIndex,
             elapsedMs: 0,

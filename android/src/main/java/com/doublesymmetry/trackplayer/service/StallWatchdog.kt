@@ -100,10 +100,12 @@ internal class StallWatchdog(private val stallStopMs: () -> Long) {
         /**
          * States in which a fan who wants to play should hear sound (model.State values).
          * "error" is one of them: a play that failed while the fan still wants it is silence with
-         * no message. The crossfade engines report a source failure (servers that stop answering)
-         * only as "error" with no playback-error event, so without it the fan heard nothing and
-         * saw nothing (Djeeloo device check 2, 2026-12-27). After the delay the play is paused and
-         * reported like any stall.
+         * no message. The crossfade engines used to report a source failure (servers that stop
+         * answering) only as "error" with no playback-error event, so without it the fan heard
+         * nothing and saw nothing (Djeeloo device check 2, 2026-12-27). They now send
+         * playback-error at once (reportActiveEngineFailure, 2026-12-30); a play still in error
+         * after the delay is paused and reported like any stall, a second notice the app may get
+         * when it did nothing about the first.
          */
         val ACTIVE_STATES = setOf("loading", "buffering", "ready", "playing", "error")
         /**

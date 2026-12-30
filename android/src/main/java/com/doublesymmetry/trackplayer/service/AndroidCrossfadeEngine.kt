@@ -40,6 +40,14 @@ internal fun androidXfadeLog(message: String) {
     runCatching { Timber.tag("RNTP-Crossfade").d(formatted) }
 }
 
+/**
+ * The `playback-error` code of an ExoPlayer error, as the standard player sends it: KotlinAudio
+ * turns ERROR_CODE_IO_BAD_HTTP_STATUS into io-bad-http-status and MusicService adds "android-".
+ * The same text here, so an expired link reads the same whichever player plays.
+ */
+internal fun playbackErrorCode(errorCodeName: String): String =
+    "android-" + errorCodeName.removePrefix("ERROR_CODE_").lowercase(Locale.ROOT).replace('_', '-')
+
 internal interface AndroidCrossfadeEnginePort {
     val name: String
     /**
@@ -223,15 +231,8 @@ internal class AndroidCrossfadeEngine(
     override val playerErrorMessage: String?
         get() = player.playerError?.message
 
-    // KotlinAudio turns ExoPlayer's ERROR_CODE_IO_BAD_HTTP_STATUS into io-bad-http-status and
-    // MusicService adds "android-": the same text here, so an expired link reads the same on
-    // the standard player and on this one.
     override val playerErrorCode: String?
-        get() = player.playerError?.errorCodeName
-            ?.removePrefix("ERROR_CODE_")
-            ?.lowercase(Locale.ROOT)
-            ?.replace('_', '-')
-            ?.let { "android-$it" }
+        get() = player.playerError?.errorCodeName?.let(::playbackErrorCode)
 
     override suspend fun prepare(
         item: TrackAudioItem,

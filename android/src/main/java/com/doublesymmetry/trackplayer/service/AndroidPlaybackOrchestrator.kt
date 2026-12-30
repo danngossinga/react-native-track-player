@@ -1463,12 +1463,16 @@ internal class AndroidPlaybackOrchestrator private constructor(
             reportedFailureEngine = null
             return false
         }
-        if (reportedFailureEngine === activeEngine) return true
         if (activeCrossfadeCancellation != null || state in FADE_STATES) return true
+        // Checked at every look, not only at the report: a seek on the dead song (or a command
+        // that ran between the failure and the report) may have set a playing state again.
+        if (state in FAILS_TO_ERROR_STATES && currentIndex in queue.indices) {
+            setState(AndroidPlaybackOrchestratorState.ERROR)
+        }
+        if (reportedFailureEngine === activeEngine) return true
         reportedFailureEngine = activeEngine
         if (currentIndex !in queue.indices) return true
         androidXfadeLog("active engine failed index=$currentIndex engine=${activeEngine.name} error=$message")
-        if (state in FAILS_TO_ERROR_STATES) setState(AndroidPlaybackOrchestratorState.ERROR)
         delegate.onPlaybackError(activeEngine.playerErrorCode ?: GENERIC_ENGINE_ERROR_CODE, message)
         return true
     }
@@ -1668,8 +1672,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
             AndroidPlaybackOrchestratorState.LOADING,
             AndroidPlaybackOrchestratorState.PLAYING_SINGLE,
             AndroidPlaybackOrchestratorState.PRELOADING_NEXT,
-            AndroidPlaybackOrchestratorState.SEEKING,
-            AndroidPlaybackOrchestratorState.SKIPPING
+            AndroidPlaybackOrchestratorState.SEEKING
         )
         /** A fade under way owns its states (see reportActiveEngineFailure). */
         private val FADE_STATES = setOf(

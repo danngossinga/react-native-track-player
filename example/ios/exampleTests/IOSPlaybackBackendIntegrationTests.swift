@@ -1245,6 +1245,57 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         orchestrator.pause()
     }
 
+    /// One player for every mode (Dan 2026-12-30): a song the crossfade player cannot load is
+    /// reported once per load, as the standard player's playback-error, and becomes the current
+    /// song (as on Android), so the app renews the right link and a play retries that song.
+    func test_realOrchestratorReportsASongThatCannotLoadOncePerLoad() throws {
+        let fixtureURL = try bundledAudioURL()
+        let good = makeTrack(id: "plays", url: fixtureURL, duration: 28.2)
+        let missing = makeTrack(
+            id: "missing",
+            url: URL(fileURLWithPath: "/missing-rntp-fixture-\(UUID().uuidString).m4a"),
+            duration: 30
+        )
+        let orchestrator = IOSPlaybackOrchestrator()
+        let delegate = RecordingOrchestratorDelegate()
+        orchestrator.delegate = delegate
+        orchestrator.replaceQueue([good, missing])
+
+        func skip(to index: Int) -> Result<Void, Error>? {
+            let done = expectation(description: "skip to \(index)")
+            let result = ObjectBox<Result<Void, Error>>()
+            orchestrator.skip(to: index) {
+                result.value = $0
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 10)
+            return result.value
+        }
+
+        if case .failure(let error) = try XCTUnwrap(skip(to: 0)) {
+            XCTFail("the good track failed to load: \(error)")
+        }
+        XCTAssertTrue(delegate.playbackErrors.isEmpty)
+
+        guard case .failure = try XCTUnwrap(skip(to: 1)) else {
+            return XCTFail("a missing file must fail to load")
+        }
+        let reported = expectation(description: "failure reported")
+        DispatchQueue.main.async { reported.fulfill() }
+        wait(for: [reported], timeout: 2)
+        XCTAssertEqual(orchestrator.state, .error)
+        XCTAssertEqual(orchestrator.currentIndex, 1)
+        XCTAssertEqual(delegate.activeTrackChanges.last ?? nil, 1)
+        XCTAssertEqual(delegate.playbackErrors.map(\.code), [IOSPlaybackOrchestrator.engineFailureCode])
+
+        // A new load of the same song that fails again is reported again.
+        _ = skip(to: 1)
+        let again = expectation(description: "second failure reported")
+        DispatchQueue.main.async { again.fulfill() }
+        wait(for: [again], timeout: 2)
+        XCTAssertEqual(delegate.playbackErrors.count, 2)
+    }
+
     /// The `playBuffer` option (seconds) is taken when it is a finite number of at least 0; any
     /// other value keeps the default 2.5 s, which is ExoPlayer's start buffer on Android too.
     func test_playBufferOptionKeepsTheDefaultUnlessValid() {
@@ -3116,4 +3167,9 @@ private final class RecordingOrchestratorDelegate: IOSPlaybackOrchestratorDelega
     }
 
     func playbackOrchestratorDidUpdateNowPlaying(_ orchestrator: IOSPlaybackOrchestrator) {}
+
+    var playbackErrors: [(code: String, message: String)] = []
+    func playbackOrchestrator(_ orchestrator: IOSPlaybackOrchestrator, didFailPlayback code: String, message: String) {
+        playbackErrors.append((code: code, message: message))
+    }
 }

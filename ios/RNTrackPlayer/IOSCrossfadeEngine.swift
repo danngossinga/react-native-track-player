@@ -170,7 +170,7 @@ final class IOSCrossfadeEngine {
     /// Why the song this engine holds cannot play: a load that failed (an expired link answers
     /// 403, DJE-304), or an item that failed later, mid-play (its status observation ends once the
     /// item is ready, so the status is read here). Nil while nothing failed. The orchestrator
-    /// reports it to JS once per load ([failureLoad]), as the standard player does.
+    /// reports it to JS once per load (`failureLoad`), as the standard player does.
     var failure: Error? {
         if let loadFailure { return loadFailure }
         guard let item = player.currentItem, item.status == .failed else { return nil }
