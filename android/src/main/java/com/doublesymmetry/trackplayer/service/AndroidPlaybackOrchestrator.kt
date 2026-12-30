@@ -1449,6 +1449,9 @@ internal class AndroidPlaybackOrchestrator private constructor(
         if (nextIndex != null) {
             startTrackAt(nextIndex, 0L, emitTrackChange = true, oldPositionMs = endedPosition)
         } else {
+            // The queue is over: the player no longer means to play, as the standard player
+            // reports at its end (smart-music-player e2e ORDER-REPEAT-OFF) and as on iOS.
+            playWhenReady = false
             setState(AndroidPlaybackOrchestratorState.ENDED)
             delegate.onQueueEnded(endedIndex, endedPosition)
         }

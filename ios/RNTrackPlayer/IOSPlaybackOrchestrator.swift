@@ -2256,6 +2256,9 @@ final class IOSPlaybackOrchestrator {
             if let next = nextIndex(after: currentIndex) {
                 skip(to: next, initialTime: 0, reusePreparedStandby: false) { _ in }
             } else {
+                // The queue is over: the player no longer means to play, as the standard player
+                // reports at its end (smart-music-player e2e ORDER-REPEAT-OFF) and as on Android.
+                playWhenReady = false
                 state = .ended
                 emitStateIfNeeded()
                 delegate?.playbackOrchestrator(self, didEndQueueAt: currentIndex, position: currentTime)
