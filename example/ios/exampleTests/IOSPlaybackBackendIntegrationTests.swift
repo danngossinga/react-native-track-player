@@ -1510,6 +1510,32 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertEqual(orchestrator.currentTime, 7, accuracy: 1)
     }
 
+    func test_seekAfterStopThenPauseStillLoadsTheSong() throws {
+        // stop() then pause() reports paused (as on Android) with nothing loaded; the seek must
+        // still load the song there instead of seeking an empty engine (fork PR 40 bot reviews).
+        let url = try bundledAudioURL()
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        orchestrator.replaceQueue([makeTrack(id: "stop-pause-seek-0", url: url, duration: 28.2)], currentIndex: 0)
+        let playing = expectation(description: "song playing")
+        orchestrator.play { _ in playing.fulfill() }
+        wait(for: [playing], timeout: 10)
+        orchestrator.stop()
+        orchestrator.pause()
+        XCTAssertEqual(orchestrator.state, .paused)
+
+        let sought = expectation(description: "seek after stop and pause")
+        orchestrator.seek(to: 7) { result in
+            if case .failure(let error) = result { XCTFail("Seek after stop and pause failed: \(error)") }
+            sought.fulfill()
+        }
+        wait(for: [sought], timeout: 10)
+        XCTAssertEqual(orchestrator.currentIndex, 0)
+        XCTAssertEqual(orchestrator.playbackState.rawValue, State.paused.rawValue)
+        XCTAssertEqual(orchestrator.currentTime, 7, accuracy: 1)
+    }
+
     func test_skipToTheSongAlreadyPlayingGoesBackToItsStartWithoutLoadingAgain() throws {
         // Time to sound (2026-12-07): replaying the same song used to reset both engines and load
         // it again; the active engine already holds it, so going back to the start is enough.

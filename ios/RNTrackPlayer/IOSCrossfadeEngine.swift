@@ -98,6 +98,10 @@ final class IOSCrossfadeEngine {
         return max(playBuffer, smallestStartBufferSeconds)
     }
     private let player = AVPlayer()
+
+    /// Whether a song is loaded at all (a reset leaves none). The orchestrator reads it to load
+    /// the song before a seek when a stop emptied this engine.
+    var holdsItem: Bool { player.currentItem != nil }
     private var pendingAsset: AVURLAsset?
     /// The current item's light start (IOSLightStart, PlaybackBackend.swift): lowest quality until
     /// it plays or has its start segments.
