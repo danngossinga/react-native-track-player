@@ -17,6 +17,10 @@ enum IOSPlaybackOrchestratorState {
     case seeking
     case skipping
     case ended
+    /// After stop(): the song stays the active one but nothing is loaded, like the standard
+    /// backend's stop (state "stopped", same track, play() starts it again from 0). Android's
+    /// orchestrator has the same STOPPED state.
+    case stopped
     case error
 }
 
@@ -380,6 +384,8 @@ final class IOSPlaybackOrchestrator {
             return .paused
         case .ended:
             return .ended
+        case .stopped:
+            return .stopped
         case .error:
             return .error
         }
@@ -601,7 +607,7 @@ final class IOSPlaybackOrchestrator {
             } else {
                 recoverCurrentItem(position: resumePosition, reason: "play_from_paused", completion: completion)
             }
-        case .idle, .ended:
+        case .idle, .ended, .stopped:
             let indexToPlay = queue.indices.contains(currentIndex) ? currentIndex : 0
             guard queue.indices.contains(indexToPlay) else {
                 completion?(.failure(makeError("empty_queue", "No track is available to play.")))
@@ -693,9 +699,10 @@ final class IOSPlaybackOrchestrator {
         cancelActiveCrossfade(errorCode: "stop")
         cancelAllWork()
         resetEngines()
-        currentIndex = -1
+        // The song stays the active one (standard backend and Android keep it too): a stop is not
+        // a queue change. Only the saved position goes, since play() starts it again from 0.
         checkpointStore.clear()
-        state = .idle
+        state = queue.indices.contains(currentIndex) ? .stopped : .idle
         emitStateIfNeeded()
         refreshNowPlaying()
     }

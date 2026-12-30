@@ -263,9 +263,11 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
             backend.removeUpcomingTracks()
             XCTAssertEqual(ids(), ["ghost-b", "ghost-c"])
             XCTAssertEqual(orchestrator.queueSnapshot.map(playbackBackendTrackID), ids())
-            // Stopped: the orchestrator drops its index but keeps the queue.
+            // Stopped: the song stays the active one and the queue is kept, as with the standard
+            // backend (state "stopped", play() starts the same song again).
             backend.stop()
-            XCTAssertEqual(orchestrator.currentIndex, -1)
+            XCTAssertEqual(orchestrator.currentIndex, 1)
+            XCTAssertEqual(orchestrator.playbackState.rawValue, State.stopped.rawValue)
             backend.removeUpcomingTracks()
             XCTAssertEqual(ids(), ["ghost-b", "ghost-c"])
 
