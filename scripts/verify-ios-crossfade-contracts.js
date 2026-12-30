@@ -49,7 +49,7 @@ const cancelAllWork = section(
 );
 const cancelScheduledPlaybackWork = section(
   orchestrator,
-  'private func cancelScheduledPlaybackWork()',
+  'private func cancelScheduledPlaybackWork(',
   'private func queueHash()'
 );
 const cancelStandbyMaintenanceLocked = section(
