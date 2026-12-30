@@ -61,10 +61,10 @@ internal class CrossfadeBecomingNoisy(
         /**
          * Whether an unplug pauses the crossfade player: only while it means to play, so an
          * ended queue or a stop keeps its state (and a paused load keeps running). The same rule
-         * as iOS's (`crossfadePausesOnUnplug`, PlaybackBackend.swift) except for ERROR: here a
-         * fade whose incoming song failed sets it while the outgoing song still sounds (see
-         * MusicService's FOCUS_RELEASING_STATES), so it pauses; on iOS the system silences the
-         * engines anyway, and its error state is kept.
+         * as iOS's (`crossfadePausesOnUnplug`, PlaybackBackend.swift), ERROR included: a fade
+         * whose incoming song failed sets it while the outgoing song still sounds (see
+         * MusicService's FOCUS_RELEASING_STATES), and a recovery must not start the music again
+         * out of the speaker, so it pauses.
          */
         fun pausesOnUnplug(playWhenReady: Boolean, state: AudioPlayerState): Boolean =
             playWhenReady && state !in KEEPS_STATE
