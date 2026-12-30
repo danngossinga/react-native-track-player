@@ -68,6 +68,9 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
         self.onDisposed = onDisposed
         self.isAuthoritative = initiallyAuthoritative
         self.incomingQueueProvider = incomingQueueProvider
+        // The repeat mode lives on the shared player (setRepeatMode and handoffs write it there);
+        // the orchestrator reads it at each natural end, so a change applies at once.
+        orchestrator.repeatModeRawValue = { [weak player] in player?.repeatMode.rawValue ?? 0 }
     }
 
     var playbackState: State { return orchestrator.playbackState }

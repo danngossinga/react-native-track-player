@@ -1531,6 +1531,36 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertEqual(orchestrator.currentIndex, 0)
     }
 
+    func test_repeatOneStartsTheSameSongAgainAtItsEnd() throws {
+        // As the standard player: with repeat one (SwiftAudioEx value 1) the end of a song starts it
+        // again from 0 instead of moving on (smart-music-player e2e ORDER-REPEAT-ONE).
+        let url = try bundledAudioURL()
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.setVolume(0)
+        orchestrator.repeatModeRawValue = { 1 }
+        defer { orchestrator.stop() }
+        orchestrator.replaceQueue([
+            makeTrack(id: "repeat-one-0", url: url, duration: 28.2),
+            makeTrack(id: "repeat-one-1", url: url, duration: 28.2)
+        ], currentIndex: 0)
+        let playing = expectation(description: "song playing")
+        orchestrator.play { _ in playing.fulfill() }
+        wait(for: [playing], timeout: 10)
+        let sought = expectation(description: "seek near the end")
+        orchestrator.seek(to: max(0, orchestrator.duration - 1)) { _ in sought.fulfill() }
+        wait(for: [sought], timeout: 10)
+
+        let restarted = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in
+                orchestrator.state == .playingSingle && orchestrator.currentTime < 3
+            },
+            object: nil
+        )
+        wait(for: [restarted], timeout: 10)
+        XCTAssertEqual(orchestrator.currentIndex, 0, "repeat one stays on the same song")
+        XCTAssertTrue(orchestrator.playWhenReady)
+    }
+
     func test_skipToTheSongAlreadyPlayingGoesBackToItsStartWithoutLoadingAgain() throws {
         // Time to sound (2026-12-07): replaying the same song used to reset both engines and load
         // it again; the active engine already holds it, so going back to the start is enough.
