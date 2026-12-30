@@ -2029,6 +2029,15 @@ final class IOSPlaybackOrchestrator {
             // An armed fade waits for a position the dead song never reaches: it ends in error
             // first, as Android's armed wait does (delayChecked), then the song is reported.
             cancelScheduledCrossfade(reason: "crossfade_engine_error", eventState: "error")
+            // A fade whose start was already admitted could not be cancelled: it owns the states
+            // and moves on to the next song, as on Android; look again after it.
+            crossfadeMutationLock.lock()
+            let fadeStarting = scheduledCrossfade != nil
+            crossfadeMutationLock.unlock()
+            if fadeStarting {
+                scheduleEndObserver()
+                return
+            }
             state = .error
             emitStateIfNeeded()
             refreshNowPlaying()
