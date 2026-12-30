@@ -380,6 +380,22 @@ class PlayStartWaitTest {
     }
 
     @Test
+    fun theEndOfTheQueueNoLongerMeansToPlay() = runTest {
+        // Same as the standard player and iOS: at the end of the last song the player is ended and
+        // playWhenReady is false (smart-music-player e2e ORDER-REPEAT-OFF).
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(1))
+        rig.orchestrator.play()
+        runCurrent()
+        rig.a.ended = true
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(AndroidPlaybackOrchestratorState.ENDED, rig.orchestrator.state)
+        assertFalse(rig.orchestrator.playWhenReady)
+        rig.orchestrator.release()
+    }
+
+    @Test
     fun aNaturalAdvanceThatNeverStartsEndsPaused() = runTest {
         val rig = Rig(this)
         rig.orchestrator.setQueue(rig.items(2))

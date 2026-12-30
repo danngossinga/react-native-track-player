@@ -1525,6 +1525,30 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertEqual(delegate.states.last, State.stopped.rawValue)
     }
 
+    func test_theEndOfTheQueueNoLongerMeansToPlay() throws {
+        // Same as the standard player and Android: at the end of the last song the player is
+        // ended and playWhenReady is false (smart-music-player e2e ORDER-REPEAT-OFF).
+        let url = try bundledAudioURL()
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        orchestrator.replaceQueue([makeTrack(id: "queue-end-0", url: url, duration: 28.2)], currentIndex: 0)
+        let playing = expectation(description: "song playing")
+        orchestrator.play { _ in playing.fulfill() }
+        wait(for: [playing], timeout: 10)
+        let sought = expectation(description: "seek near the end")
+        orchestrator.seek(to: max(0, orchestrator.duration - 1)) { _ in sought.fulfill() }
+        wait(for: [sought], timeout: 10)
+
+        let ended = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in orchestrator.state == .ended },
+            object: nil
+        )
+        wait(for: [ended], timeout: 10)
+        XCTAssertFalse(orchestrator.playWhenReady)
+        XCTAssertEqual(orchestrator.playbackState.rawValue, State.ended.rawValue)
+    }
+
     func test_seekAfterStopThenPauseStillLoadsTheSong() throws {
         // stop() then pause() reports paused (as on Android) with nothing loaded; the seek must
         // still load the song there instead of seeking an empty engine (fork PR 40 bot reviews).
