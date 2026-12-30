@@ -302,6 +302,8 @@ class AndroidPlaybackOrchestratorCancellationTest {
         val orchestrator = AndroidPlaybackOrchestrator.forTesting(backgroundScope, delegate, engineA, engineB)
         try {
             val items = testItems(2)
+            // Own queue ids: the song loaded must not be found in the queue (load's other path).
+            items.forEach { it.track.setQueueId(TrackQueueIds.next()) }
             orchestrator.setQueue(listOf(items[0]))
             orchestrator.play()
             runCurrent()
