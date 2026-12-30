@@ -741,7 +741,9 @@ final class IOSPlaybackOrchestrator {
         IOSPlaybackLog.log("seek to=\(position) state=\(state)")
         // After a stop nothing is loaded: load the song at the asked position, paused unless a play
         // is wanted, like Android's seekTo (ensureActivePrepared) and the standard backend's reload.
-        if state == .stopped {
+        // A pause after the stop turns the state to paused (as on Android) with the engine still
+        // empty, so the engine itself is asked too (Codex and Greptile on fork PR 40).
+        if state == .stopped || (state == .paused && hasCurrentItem && !activeEngine.holdsItem) {
             loadIndex(currentIndex, position: max(0, position), autoPlay: playWhenReady, completion: completion)
             return
         }
