@@ -1496,6 +1496,8 @@ internal class AndroidPlaybackOrchestrator private constructor(
                 // The repeat mode may have changed during the wait (Codex): the next song must be
                 // the one the advance was armed for.
                 nextIndexFor(fromIndex) == toIndex &&
+                // Repeat one chosen during the wait: the end restarts this song instead.
+                repeatMode != RepeatMode.ONE &&
                 activeEngine === outgoing &&
                 activeCrossfadeCancellation == null &&
                 seamlessTargetReady(toIndex) &&

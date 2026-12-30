@@ -395,11 +395,15 @@ class PlayStartWaitTest {
         rig.orchestrator.setRepeatMode(RepeatMode.ONE)
         rig.orchestrator.play()
         runCurrent()
+        val preparesBefore = rig.a.prepares + rig.b.prepares
         rig.a.ended = true
         advanceTimeBy(1_000L)
         runCurrent()
         assertEquals(0, rig.orchestrator.currentIndex)
         assertTrue(rig.orchestrator.playWhenReady)
+        assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, rig.orchestrator.state)
+        // The song was loaded again on the active engine, rather than left ended.
+        assertTrue(rig.a.prepares + rig.b.prepares > preparesBefore)
         rig.orchestrator.release()
     }
 
@@ -911,6 +915,31 @@ class PlayStartWaitTest {
 
         assertEquals(1, rig.orchestrator.currentIndex)
         assertFalse(standby.playWhenReady)
+        rig.orchestrator.release()
+    }
+
+    @Test
+    fun repeatOneChosenDuringTheWaitDropsTheSeamlessAdvance() = runTest {
+        // An advance armed for the next song must not run once repeat one is chosen: the end then
+        // restarts this song (review of fork PR 42).
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(2))
+        rig.orchestrator.play()
+        runCurrent()
+        advanceTimeBy(2_000L)
+        runCurrent()
+        assertTrue("second song loaded as the next one", rig.b.isPreparedFor(rig.lastItems[1]))
+        rig.a.position = 59_500L
+        advanceTimeBy(300L)
+        runCurrent()
+
+        rig.orchestrator.setRepeatMode(RepeatMode.ONE)
+        rig.a.position = 59_990L
+        advanceTimeBy(100L)
+        runCurrent()
+
+        assertEquals(0, rig.orchestrator.currentIndex)
+        assertFalse(rig.b.playWhenReady)
         rig.orchestrator.release()
     }
 
