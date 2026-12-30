@@ -1445,6 +1445,12 @@ internal class AndroidPlaybackOrchestrator private constructor(
         if (seamlessJob?.isActive == true) return
         val endedIndex = currentIndex
         val endedPosition = activeEngine.positionMs
+        if (repeatMode == RepeatMode.ONE) {
+            // Repeat one: the same song again from its start, as the standard player does. This
+            // player used to move on to the next song (smart-music-player e2e ORDER-REPEAT-ONE).
+            startTrackAt(endedIndex, 0L, emitTrackChange = true, oldPositionMs = endedPosition)
+            return
+        }
         val nextIndex = nextIndexFor(currentIndex)
         if (nextIndex != null) {
             startTrackAt(nextIndex, 0L, emitTrackChange = true, oldPositionMs = endedPosition)
@@ -1475,6 +1481,8 @@ internal class AndroidPlaybackOrchestrator private constructor(
     private fun startSeamlessAdvanceIfDue() {
         if (seamlessJob?.isActive == true) return
         if (activeCrossfadeCancellation != null) return
+        // Repeating one song restarts it at its end (monitorActiveEngine): nothing to hand over.
+        if (repeatMode == RepeatMode.ONE) return
         val fromIndex = currentIndex
         val toIndex = nextIndexFor(fromIndex) ?: return
         if (!seamlessTargetReady(toIndex)) return

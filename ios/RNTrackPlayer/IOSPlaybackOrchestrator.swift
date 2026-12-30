@@ -128,6 +128,13 @@ final class IOSPlaybackOrchestrator {
 
     private let engineA = IOSCrossfadeEngine(name: "engineA")
     private let engineB = IOSCrossfadeEngine(name: "engineB")
+    /// The repeat mode as SwiftAudioEx numbers it (0 off, 1 track, 2 queue), read at each natural
+    /// end. Before, this player ignored it: repeat did nothing in crossfade mode on iPhone, and
+    /// since every mode runs here (smart-music-player PR 47) the e2e ORDER-REPEAT-ONE caught it.
+    var repeatModeRawValue: () -> Int = { 0 }
+    private static let repeatTrack = 1
+    private static let repeatQueue = 2
+
     /// How long an engine may take to load a track (ms); both engines read it at every load.
     var prepareTimeoutMs: () -> Int = { prepareTimeoutDefaultMs } {
         didSet {
@@ -2029,9 +2036,12 @@ final class IOSPlaybackOrchestrator {
         return queue[index].duration ?? 0
     }
 
+    /// The song after `index` in list order; after the last one, the first again when the whole
+    /// queue repeats (as Android's nextIndexFor). Repeating one song is handled at the natural end.
     private func nextIndex(after index: Int) -> Int? {
         let next = index + 1
-        return queue.indices.contains(next) ? next : nil
+        if queue.indices.contains(next) { return next }
+        return repeatModeRawValue() == Self.repeatQueue && !queue.isEmpty ? 0 : nil
     }
 
     /// Tells JS once (`playback-error`) why the current song cannot play: a link that expired (a
@@ -2068,7 +2078,9 @@ final class IOSPlaybackOrchestrator {
             activeEngine.clearBoundary()
             seamlessAdvance = nil
         }
+        // Repeating one song restarts it at its end (see the end observer): nothing to hand over.
         guard state == .playingSingle, playWhenReady, !isFadeArmed(),
+              repeatModeRawValue() != Self.repeatTrack,
               let next = nextIndex(after: currentIndex),
               seamlessTargetReady(next) else { return }
         let total = duration
@@ -2253,7 +2265,10 @@ final class IOSPlaybackOrchestrator {
             }
         }
         if nearEnd {
-            if let next = nextIndex(after: currentIndex) {
+            if repeatModeRawValue() == Self.repeatTrack {
+                // Repeat one: the same song again from its start, as the standard player does.
+                skip(to: currentIndex, initialTime: 0, reusePreparedStandby: false) { _ in }
+            } else if let next = nextIndex(after: currentIndex) {
                 skip(to: next, initialTime: 0, reusePreparedStandby: false) { _ in }
             } else {
                 // The queue is over: the player no longer means to play, as the standard player

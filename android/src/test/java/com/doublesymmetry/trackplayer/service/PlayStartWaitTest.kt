@@ -403,6 +403,23 @@ class PlayStartWaitTest {
     }
 
     @Test
+    fun repeatOneStartsTheSameSongAgainAtItsEnd() = runTest {
+        // As the standard player: with repeat one the end of a song starts it again from 0
+        // instead of moving on (smart-music-player e2e ORDER-REPEAT-ONE).
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(2))
+        rig.orchestrator.setRepeatMode(RepeatMode.ONE)
+        rig.orchestrator.play()
+        runCurrent()
+        rig.a.ended = true
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(0, rig.orchestrator.currentIndex)
+        assertTrue(rig.orchestrator.playWhenReady)
+        rig.orchestrator.release()
+    }
+
+    @Test
     fun aNaturalAdvanceThatNeverStartsEndsPaused() = runTest {
         val rig = Rig(this)
         rig.orchestrator.setQueue(rig.items(2))
