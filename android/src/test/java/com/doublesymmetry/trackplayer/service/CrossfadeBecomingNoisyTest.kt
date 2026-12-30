@@ -26,10 +26,10 @@ class CrossfadeBecomingNoisyTest {
 
     @Test
     fun anUnplugPausesOnlyWhileThePlayerMeansToPlay() {
-        for (state in listOf(AudioPlayerState.PLAYING, AudioPlayerState.BUFFERING, AudioPlayerState.LOADING, AudioPlayerState.READY, AudioPlayerState.PAUSED)) {
+        for (state in listOf(AudioPlayerState.PLAYING, AudioPlayerState.BUFFERING, AudioPlayerState.LOADING, AudioPlayerState.READY, AudioPlayerState.PAUSED, AudioPlayerState.ERROR)) {
             assertTrue(state.name, CrossfadeBecomingNoisy.pausesOnUnplug(playWhenReady = true, state = state))
         }
-        for (state in listOf(AudioPlayerState.IDLE, AudioPlayerState.STOPPED, AudioPlayerState.ENDED, AudioPlayerState.ERROR)) {
+        for (state in listOf(AudioPlayerState.IDLE, AudioPlayerState.STOPPED, AudioPlayerState.ENDED)) {
             assertFalse(state.name, CrossfadeBecomingNoisy.pausesOnUnplug(playWhenReady = true, state = state))
         }
         assertFalse(CrossfadeBecomingNoisy.pausesOnUnplug(playWhenReady = false, state = AudioPlayerState.PAUSED))
