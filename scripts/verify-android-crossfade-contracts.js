@@ -295,7 +295,7 @@ assert(
 
 // Every engine load and seek passes the app's setting, never a number. Each call is checked rather
 // than a fixed count, so a new load path (one more call) needs no edit here.
-const engineLoadsAndSeeks = orchestrator.match(/Engine\.(?:prepare|seekTo)\([^\n]*/g) || [];
+const engineLoadsAndSeeks = orchestrator.match(/\.(?:prepare|seekTo)\([^\n]*/g) || [];
 assert(
   !/timeoutMs\s*=\s*\d/.test(orchestrator) &&
     engineLoadsAndSeeks.length > 0 &&
