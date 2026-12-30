@@ -2,6 +2,7 @@ package com.doublesymmetry.trackplayer.service
 
 import com.doublesymmetry.kotlinaudio.models.AudioPlayerState
 import com.doublesymmetry.kotlinaudio.models.MediaType
+import com.doublesymmetry.kotlinaudio.models.RepeatMode
 import com.doublesymmetry.trackplayer.model.Track
 import com.doublesymmetry.trackplayer.model.TrackAudioItem
 import com.doublesymmetry.trackplayer.utils.RejectionException
@@ -840,6 +841,59 @@ class PlayStartWaitTest {
         assertEquals(1, rig.orchestrator.currentIndex)
         assertEquals("one track change, from the first song", 1, rig.delegate.trackChanges.count { it == (1 to 0) })
         assertFalse("no loading state at the handover", AudioPlayerState.LOADING in rig.delegate.states)
+        rig.orchestrator.release()
+    }
+
+    // Codex (PR #39): the song after next loads once the outgoing song is over, not near the end
+    // as after a fade (that wait was media time on a wall clock: too late at a higher rate).
+    @Test
+    fun theSongAfterNextLoadsSoonAfterASeamlessAdvance() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(3))
+        rig.orchestrator.play()
+        runCurrent()
+        rig.a.position = 59_500L
+        advanceTimeBy(300L)
+        runCurrent()
+        rig.a.position = 59_970L
+        advanceTimeBy(60L)
+        runCurrent()
+        assertEquals(1, rig.orchestrator.currentIndex)
+
+        advanceTimeBy(2_000L)
+        runCurrent()
+
+        assertTrue(rig.a.isPreparedFor(rig.lastItems[2]))
+        rig.orchestrator.release()
+    }
+
+    // Codex (PR #39): repeat turned off during the last second of the last song ends the queue;
+    // the advance armed while repeat was on does not start the first song.
+    @Test
+    fun repeatTurnedOffDuringTheWaitDropsTheSeamlessAdvance() = runTest {
+        val rig = Rig(this)
+        rig.orchestrator.setRepeatMode(RepeatMode.ALL)
+        rig.orchestrator.setQueue(rig.items(2))
+        rig.orchestrator.play()
+        runCurrent()
+        rig.orchestrator.skip(1)
+        runCurrent()
+        val active = if (rig.a.playWhenReady) rig.a else rig.b
+        val standby = if (active === rig.a) rig.b else rig.a
+        advanceTimeBy(2_000L)
+        runCurrent()
+        assertTrue("first song loaded as the next one", standby.isPreparedFor(rig.lastItems[0]))
+        active.position = 59_500L
+        advanceTimeBy(300L)
+        runCurrent()
+
+        rig.orchestrator.setRepeatMode(RepeatMode.OFF)
+        active.position = 59_990L
+        advanceTimeBy(100L)
+        runCurrent()
+
+        assertEquals(1, rig.orchestrator.currentIndex)
+        assertFalse(standby.playWhenReady)
         rig.orchestrator.release()
     }
 

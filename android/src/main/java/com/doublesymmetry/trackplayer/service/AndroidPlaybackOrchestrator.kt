@@ -1067,7 +1067,8 @@ internal class AndroidPlaybackOrchestrator private constructor(
         )
     }
 
-    private fun schedulePostCrossfadeStandbyMaintenance(crossfadeDurationMs: Long) {
+    /** [preloadSoon]: loads after the settle delay only (seamless advance), not near the end. */
+    private fun schedulePostCrossfadeStandbyMaintenance(crossfadeDurationMs: Long, preloadSoon: Boolean = false) {
         standbyMaintenanceJob?.cancel()
         if (!playWhenReady || state != AndroidPlaybackOrchestratorState.PLAYING_SINGLE) return
         if (nextIndexFor(currentIndex) == null) return
@@ -1077,7 +1078,7 @@ internal class AndroidPlaybackOrchestrator private constructor(
         val activeDurationMs = durationMs
         val activePositionMs = positionMs
         val settleMs = POST_CROSSFADE_SETTLE_MS
-        val targetPreloadPositionMs = if (activeDurationMs > 0L) {
+        val targetPreloadPositionMs = if (activeDurationMs > 0L && !preloadSoon) {
             max(
                 activePositionMs + settleMs,
                 activeDurationMs - max(1L, crossfadeDurationMs) - POST_CROSSFADE_PRELOAD_LEAD_MS
@@ -1484,6 +1485,9 @@ internal class AndroidPlaybackOrchestrator private constructor(
                 state == AndroidPlaybackOrchestratorState.PLAYING_SINGLE &&
                 queueGeneration == generation &&
                 currentIndex == fromIndex &&
+                // The repeat mode may have changed during the wait (Codex): the next song must be
+                // the one the advance was armed for.
+                nextIndexFor(fromIndex) == toIndex &&
                 activeEngine === outgoing &&
                 activeCrossfadeCancellation == null &&
                 seamlessTargetReady(toIndex) &&
@@ -1524,8 +1528,11 @@ internal class AndroidPlaybackOrchestrator private constructor(
             delegate.onNowPlayingChanged(toIndex)
             setState(AndroidPlaybackOrchestratorState.PLAYING_SINGLE)
             // The song that ends plays its last ms on the standby engine, which is reset and
-            // loads the song after next later, as after a fade.
-            schedulePostCrossfadeStandbyMaintenance(crossfadeDurationMs = seamlessLeadMs())
+            // loads the song after next once that is over (the settle delay), as a song started
+            // otherwise preloads its next one. Not near the end, as after a fade: that wait is
+            // counted in media time on a wall clock, too late at a higher rate (Codex), and no
+            // fade will prepare the standby in these modes.
+            schedulePostCrossfadeStandbyMaintenance(crossfadeDurationMs = seamlessLeadMs(), preloadSoon = true)
         }
     }
 
@@ -1601,7 +1608,14 @@ internal class AndroidPlaybackOrchestrator private constructor(
             state == AndroidPlaybackOrchestratorState.PAUSED_DURING_CROSSFADE
         ) return false
         androidXfadeLog("crossfade scheduled cancelled reason=rescheduled")
-        cancelCrossfade("rescheduled", promoteIncoming = false, keepStandby = true)
+        // A fade may have prepared the next song past its start (smart crossfade skips its opening
+        // silence): the seamless advance needs it at 0, so that one is loaded again (Greptile).
+        val standbyAtStart = standbyEngine.positionMs <= PREPARED_POSITION_TOLERANCE_MS
+        cancelCrossfade("rescheduled", promoteIncoming = false, keepStandby = standbyAtStart)
+        if (!standbyAtStart) {
+            standbyEngine.reset()
+            preloadTargetIndex = null
+        }
         // Loads the next song again only if the standby does not hold it (reused otherwise).
         preloadNextIfPossible()
         return true

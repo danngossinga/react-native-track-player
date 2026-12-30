@@ -1011,6 +1011,44 @@ class AndroidPlaybackOrchestratorCancellationTest {
         }
     }
 
+    // Greptile (PR #39): a fade may prepare the next song past its start (smart crossfade skips
+    // its opening silence). Once cancelled, that song is loaded again at 0, where the seamless
+    // advance needs it, instead of being reused where it stands.
+    @Test
+    fun cancelScheduledCrossfadeReloadsANextSongPreparedPastItsStart() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(backgroundScope, delegate, engineA, engineB)
+        try {
+            val items = testItems(2)
+            orchestrator.setQueue(items)
+            orchestrator.play()
+            runCurrent()
+
+            supervisorScope {
+                orchestrator.crossFadePrepare(previous = false, seekTo = 10.0)
+                val armed = async(start = CoroutineStart.UNDISPATCHED) {
+                    orchestrator.crossFade(fadeDuration = 8_000.0, waitUntil = 50_000.0)
+                }
+                runCurrent()
+                val standby = if (engineB.isPreparedFor(items[1])) engineB else engineA
+                assertTrue(standby.positionMs > 0L)
+                val preparesBefore = engineA.prepareCalls + engineB.prepareCalls
+
+                assertTrue(orchestrator.cancelScheduledCrossfade())
+                runCatching { armed.await() }
+                runCurrent()
+
+                assertTrue(standby.isPreparedFor(items[1]))
+                assertEquals(0L, standby.positionMs)
+                assertEquals(preparesBefore + 1, engineA.prepareCalls + engineB.prepareCalls)
+            }
+        } finally {
+            orchestrator.release()
+        }
+    }
+
     @Test
     fun cancelScheduledCrossfadeLeavesAFadeUnderWayAlone() = runTest {
         val engineA = FakeCrossfadeEngine("engineA")
