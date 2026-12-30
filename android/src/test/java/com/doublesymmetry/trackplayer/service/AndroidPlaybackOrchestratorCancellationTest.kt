@@ -939,6 +939,48 @@ class AndroidPlaybackOrchestratorCancellationTest {
         }
     }
 
+    // Djeeloo (2026-12-30, "one player for every mode" phone proof): leaving the fade mode 15 s
+    // before the end cancelled the waiting fade AND unloaded the next song, so the end of the
+    // song reloaded it from scratch (a gap) instead of handing over at once. iOS keeps it.
+    @Test
+    fun cancelScheduledCrossfadeKeepsTheNextSongLoaded() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            delegate,
+            engineA,
+            engineB
+        )
+        try {
+            val items = testItems(2)
+            orchestrator.setQueue(items)
+            orchestrator.play()
+            runCurrent()
+
+            supervisorScope {
+                val armed = async(start = CoroutineStart.UNDISPATCHED) {
+                    orchestrator.crossFade(fadeDuration = 8_000.0, waitUntil = 50_000.0)
+                }
+                runCurrent()
+                assertTrue(engineA.isPreparedFor(items[1]) || engineB.isPreparedFor(items[1]))
+                val preparesBefore = engineA.prepareCalls + engineB.prepareCalls
+
+                assertTrue(orchestrator.cancelScheduledCrossfade())
+                runCatching { armed.await() }
+                runCurrent()
+
+                // Still loaded on the standby engine, and not loaded a second time.
+                assertTrue(engineA.isPreparedFor(items[1]) || engineB.isPreparedFor(items[1]))
+                assertEquals(preparesBefore, engineA.prepareCalls + engineB.prepareCalls)
+                assertEquals(AndroidPlaybackOrchestratorState.PLAYING_SINGLE, orchestrator.state)
+            }
+        } finally {
+            orchestrator.release()
+        }
+    }
+
     @Test
     fun cancelScheduledCrossfadeLeavesAFadeUnderWayAlone() = runTest {
         val engineA = FakeCrossfadeEngine("engineA")

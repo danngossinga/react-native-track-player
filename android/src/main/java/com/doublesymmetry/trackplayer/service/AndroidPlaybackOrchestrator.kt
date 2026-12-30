@@ -1580,11 +1580,13 @@ internal class AndroidPlaybackOrchestrator private constructor(
 
     /**
      * Cancels the crossfade that is scheduled but has not started yet: the music plays on,
-     * untouched. As after a seek, the next song loaded for the fade is unloaded and the prepared
-     * target forgotten; the caller arms a new fade (for example with a new length the listener
-     * just chose), which prepares it again. The waiting fade reports `cancelled`, as after a
-     * seek. A fade already under way is left to finish. Answers whether a scheduled fade was
-     * cancelled. Runs on the orchestrator's thread, like the waiting fade, so the fade cannot
+     * untouched. The prepared target is forgotten, but the next song stays loaded on the standby
+     * engine, as on iOS: when the listener leaves the fade mode (one player for every mode,
+     * Djeeloo 2026-12-30) the end of the song then hands over to it with no gap (the seamless
+     * advance); the phone proof found it unloaded here and reloaded at the end. A new fade (for
+     * example with a new length) prepares it again as it needs. The waiting fade reports
+     * `cancelled`, as after a seek. A fade already under way is left to finish. Answers whether
+     * a scheduled fade was cancelled. Runs on the orchestrator's thread, like the waiting fade, so the fade cannot
      * start in between.
      */
     fun cancelScheduledCrossfade(): Boolean {
@@ -1596,7 +1598,9 @@ internal class AndroidPlaybackOrchestrator private constructor(
             state == AndroidPlaybackOrchestratorState.PAUSED_DURING_CROSSFADE
         ) return false
         androidXfadeLog("crossfade scheduled cancelled reason=rescheduled")
-        cancelCrossfade("rescheduled", promoteIncoming = false)
+        cancelCrossfade("rescheduled", promoteIncoming = false, keepStandby = true)
+        // Loads the next song again only if the standby does not hold it (reused otherwise).
+        preloadNextIfPossible()
         return true
     }
 
