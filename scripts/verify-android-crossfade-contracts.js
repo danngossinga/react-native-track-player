@@ -293,10 +293,13 @@ assert(
   'Android pingPong must emit PlaybackPlayWhenReadyChanged when play/pause flips playWhenReady, and on backend activation, or useIsPlaying stays stale.'
 );
 
-// Every engine load and seek passes the app's setting, never a number.
+// Every engine load and seek passes the app's setting, never a number. Each call is checked rather
+// than a fixed count, so a new load path (one more call) needs no edit here.
+const engineLoadsAndSeeks = orchestrator.match(/Engine\.(?:prepare|seekTo)\([^\n]*/g) || [];
 assert(
   !/timeoutMs\s*=\s*\d/.test(orchestrator) &&
-    (orchestrator.match(/timeoutMs = prepareTimeoutMs\(\)/g) || []).length === 6,
+    engineLoadsAndSeeks.length > 0 &&
+    engineLoadsAndSeeks.every((call) => call.includes('timeoutMs = prepareTimeoutMs()')),
   'Android engine loads and seeks must all pass prepareTimeoutMs(), never a fixed timeout.'
 );
 
