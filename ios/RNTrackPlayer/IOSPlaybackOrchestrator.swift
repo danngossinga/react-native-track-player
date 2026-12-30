@@ -134,7 +134,7 @@ final class IOSPlaybackOrchestrator {
     /// How early the next song starts at a seamless advance (ms), read at every advance.
     var seamlessStartLeadMs: () -> Int = { seamlessStartLeadDefaultMs }
     /// The seamless advance armed on the active engine (`armSeamlessAdvanceIfDue`): its run, from
-    /// and to indexes. Main thread.
+    /// and to indexes. Read on main; also cleared under the mutation lock by commands (any queue).
     private var seamlessAdvance: (runId: Int, fromIndex: Int, toIndex: Int)?
     /// How long playback may take to start after `play` (ms); both engines read it at every play.
     var playStartTimeoutMs: () -> Int = { playStartTimeoutDefaultMs } {
