@@ -99,6 +99,10 @@ Added fork surface:
   has not started (the music plays on), so it can be armed again, for example
   with a new length; resolves whether one was cancelled.
 - `playback-crossfade-state` reports sanitized native crossfade state.
+- The crossfade path pauses when the sound would move to the phone's speaker
+  (headphones unplugged, Bluetooth headset gone), as the standard path does:
+  Android listens to "becoming noisy", iOS to the `oldDeviceUnavailable` route
+  change. JS sees the paused state, no other event.
 
 Current validated scope:
 
