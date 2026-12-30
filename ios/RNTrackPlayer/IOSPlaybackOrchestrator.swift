@@ -1699,7 +1699,11 @@ final class IOSPlaybackOrchestrator {
         schedulePostCrossfadeStandbyMaintenance(afterCrossfadeDurationMs: context.durationMs)
     }
 
-    private func schedulePostCrossfadeStandbyMaintenance(afterCrossfadeDurationMs crossfadeDurationMs: Int) {
+    /// `preloadSoon`: loads after the settle delay only (seamless advance), not near the end.
+    private func schedulePostCrossfadeStandbyMaintenance(
+        afterCrossfadeDurationMs crossfadeDurationMs: Int,
+        preloadSoon: Bool = false
+    ) {
         crossfadeMutationLock.lock()
         cancelStandbyMaintenanceLocked()
         guard playWhenReady, state == .playingSingle, nextIndex(after: currentIndex) != nil else {
@@ -1715,7 +1719,7 @@ final class IOSPlaybackOrchestrator {
         let preloadLeadSeconds = 8.0
         let settleSeconds = 1.5
         let crossfadeSeconds = max(0.001, Double(crossfadeDurationMs) / 1000)
-        let targetPreloadPosition = activeDuration > 0
+        let targetPreloadPosition = activeDuration > 0 && !preloadSoon
             ? max(activePosition + settleSeconds, activeDuration - crossfadeSeconds - preloadLeadSeconds)
             : activePosition + settleSeconds
         let delaySeconds = max(settleSeconds, targetPreloadPosition - activePosition)
@@ -2098,6 +2102,9 @@ final class IOSPlaybackOrchestrator {
               current.runId == armed.runId, current.fromIndex == armed.fromIndex, current.toIndex == armed.toIndex,
               runId == armed.runId,
               currentIndex == armed.fromIndex,
+              // The repeat mode may have changed during the wait (Codex): the next song must be
+              // the one the advance was armed for.
+              nextIndex(after: armed.fromIndex) == armed.toIndex,
               activeEngine === outgoing,
               state == .playingSingle,
               playWhenReady,
@@ -2145,7 +2152,13 @@ final class IOSPlaybackOrchestrator {
         scheduleEndObserver()
         // The song that ends plays its last ms on the standby engine, which is reset and loads the
         // song after next later, as after a fade.
-        schedulePostCrossfadeStandbyMaintenance(afterCrossfadeDurationMs: Int(seamlessLeadSeconds() * 1000))
+        // The song after next loads once the outgoing one is over (the settle delay), not near the
+        // end as after a fade: that wait is media time on a wall clock, too late at a higher rate
+        // (Codex), and no fade will prepare the standby in these modes.
+        schedulePostCrossfadeStandbyMaintenance(
+            afterCrossfadeDurationMs: Int(seamlessLeadSeconds() * 1000),
+            preloadSoon: true
+        )
         return true
     }
 
@@ -2453,6 +2466,18 @@ final class IOSPlaybackOrchestrator {
         scheduledCrossfade = nil
         scheduledStartWorkItem?.cancel()
         scheduledStartWorkItem = nil
+        // A fade may have prepared the next song past its start (smart crossfade skips its opening
+        // silence): the seamless advance needs it at 0, so that one is loaded again (Greptile),
+        // as on Android. One at its start stays loaded.
+        var reloadsStandby = false
+        if standbyEngine.currentTime > Self.preparedPositionToleranceSeconds {
+            preparedFromIndex = nil
+            preparedToIndex = nil
+            preparedSeekTo = 0
+            standbyEngine.reset()
+            standbyEngineIndex = nil
+            reloadsStandby = preloadNextIfPossibleLocked()
+        }
         crossfadeEventGeneration &+= 1
         enqueueCrossfadeEventLocked(
             eventState,
@@ -2466,7 +2491,8 @@ final class IOSPlaybackOrchestrator {
         )
         crossfadeMutationLock.unlock()
         scheduledCrossfadeCancellationAfterClaimHook()
-        IOSPlaybackLog.log("crossfade scheduled cancelled reason=\(reason)")
+        IOSPlaybackLog.log("crossfade scheduled cancelled reason=\(reason) reloadsStandby=\(reloadsStandby)")
+        if reloadsStandby { emitStateIfNeeded() }
         return true
     }
 
