@@ -348,7 +348,8 @@ const pingPongFactory = section(player, 'case .pingPong:', 'return PingPongPlayb
 const setupPlayerTimeout = section(player, 'public func setupPlayer(', 'installPlaybackBackendFacade(initialKind:');
 assert(
   player.includes('private let prepareTimeout = TimeoutSetting(optionKey: "prepareTimeoutMs", defaultMs: prepareTimeoutDefaultMs)') &&
-    section(player, 'private func applyTimeouts(', '@objc(updateOptions:').includes('for setting in [prepareTimeout, playStartTimeout, standardReadyTimeout, standardSeekTimeout]') &&
+    // The list may grow (other timeouts join it); these four must stay in it.
+    /for setting in \[prepareTimeout, playStartTimeout, standardReadyTimeout, standardSeekTimeout[,\]]/.test(section(player, 'private func applyTimeouts(', '@objc(updateOptions:')) &&
     section(player, 'private func applyTimeouts(', '@objc(updateOptions:').includes('switch setting.apply(options) {') &&
     pingPongFactory.includes('orchestrator.prepareTimeoutMs = { [weak self] in self?.prepareTimeout.milliseconds ?? prepareTimeoutDefaultMs }') &&
     setupPlayerTimeout.includes('applyTimeouts(config)') &&
