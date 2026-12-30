@@ -736,7 +736,14 @@ final class IOSPlaybackOrchestrator {
             promoteLogicalEngineAfterCrossfadeCancellation(errorCode: "seek")
         }
         cancelActiveCrossfade(errorCode: "seek")
-        cancelScheduledPlaybackWork()
+        // As on Android, a seek keeps the next song the standby engine holds at its start when no
+        // fade was prepared on it: the end of this song still hands over at once (parity, Pullfrog
+        // on Djeeloo PR 516). Before, iOS emptied it and loaded it again after each seek.
+        crossfadeMutationLock.lock()
+        let keepsStandby = preparedToIndex == nil &&
+            nextIndex(after: currentIndex).map { seamlessTargetReady($0) } == true
+        crossfadeMutationLock.unlock()
+        cancelScheduledPlaybackWork(keepStandby: keepsStandby)
 
         let completionGate = PlaybackBackendCommandCompletion<Void> { result in
             completion?(result)
@@ -769,8 +776,8 @@ final class IOSPlaybackOrchestrator {
                     self.emitStateIfNeeded()
                     self.refreshNowPlaying()
                     self.reportActiveFailure()
-                    // The seek emptied the standby: load the next song again so the end of this
-                    // one still hands over with no gap, as Android keeps its preload on a seek.
+                    // A standby the seek emptied (a fade was prepared on it): load the next song
+                    // again so the end of this one still hands over with no gap. One kept is reused.
                     if self.playWhenReady && self.state == .playingSingle {
                         self.preloadNextIfPossible()
                     }
@@ -1861,6 +1868,11 @@ final class IOSPlaybackOrchestrator {
     private func preloadNextIfPossibleLocked() -> Bool {
         guard let next = nextIndex(after: currentIndex) else { return false }
         guard state == .playingSingle else { return false }
+        // Already loaded at its start (kept by a seek or a cancelled fade): reused, as on Android.
+        if seamlessTargetReady(next) {
+            IOSPlaybackLog.log("preload reuse index=\(next)")
+            return false
+        }
         guard canUseTrackForCrossfade(index: currentIndex), canUseTrackForCrossfade(index: next) else { return false }
         state = .preloadingNext
         let failure = enqueueStandbyPreparationLocked(index: next, position: 0) { [weak self] result in
@@ -2395,7 +2407,8 @@ final class IOSPlaybackOrchestrator {
         loadIndex(currentIndex, position: max(0, position), autoPlay: true, completion: completion)
     }
 
-    private func cancelScheduledPlaybackWork() {
+    /// `keepStandby`: a seek leaves a next song already loaded at its start where it is.
+    private func cancelScheduledPlaybackWork(keepStandby: Bool = false) {
         crossfadeMutationLock.lock()
         runId += 1
         standbyPreparationGeneration += 1
@@ -2411,9 +2424,11 @@ final class IOSPlaybackOrchestrator {
         preparedToIndex = nil
         preparedSeekTo = 0
         pendingRecoveryPosition = nil
-        standbyEngine.pause()
-        standbyEngine.reset()
-        standbyEngineIndex = nil
+        if !keepStandby {
+            standbyEngine.pause()
+            standbyEngine.reset()
+            standbyEngineIndex = nil
+        }
         // A pending seamless advance belongs to the run that just ended (pause, seek, recovery).
         seamlessAdvance = nil
         activeEngine.clearBoundary()
