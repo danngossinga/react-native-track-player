@@ -273,7 +273,7 @@ const bridge = read('ios/RNTrackPlayer/RNTrackPlayerBridge.m');
 const nativeSpec = read('src/NativeTrackPlayerModule.ts');
 const scheduledCancel = section(
   orchestrator,
-  'func cancelScheduledCrossfade(reason: String) -> Bool {',
+  'func cancelScheduledCrossfade(reason: String, eventState: String = "cancelled") -> Bool {',
   'private func cancelActiveCrossfade('
 );
 assert(
