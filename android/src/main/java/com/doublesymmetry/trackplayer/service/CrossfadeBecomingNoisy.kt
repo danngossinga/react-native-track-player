@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.media.AudioManager
+import com.doublesymmetry.kotlinaudio.models.AudioPlayerState
 
 /**
  * Pauses the crossfade (ping-pong) backend when the sound is about to come out of the phone's
@@ -54,6 +55,23 @@ internal class CrossfadeBecomingNoisy(
         listening = true
         // A broadcast already on its way when we stopped listening does nothing.
         port.register { if (listening) onNoisy() }
+    }
+
+    companion object {
+        /**
+         * Whether an unplug pauses the crossfade player: only while it means to play, so an
+         * ended queue, a stop or an error keeps its state (and a paused load keeps running). The
+         * same rule as iOS's (`crossfadePausesOnUnplug`, PlaybackBackend.swift).
+         */
+        fun pausesOnUnplug(playWhenReady: Boolean, state: AudioPlayerState): Boolean =
+            playWhenReady && state !in KEEPS_STATE
+
+        private val KEEPS_STATE = setOf(
+            AudioPlayerState.IDLE,
+            AudioPlayerState.STOPPED,
+            AudioPlayerState.ENDED,
+            AudioPlayerState.ERROR
+        )
     }
 
     /** Registers a receiver of AudioManager.ACTION_AUDIO_BECOMING_NOISY on [context]. */

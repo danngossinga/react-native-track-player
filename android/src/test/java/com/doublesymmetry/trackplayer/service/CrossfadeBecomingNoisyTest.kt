@@ -1,5 +1,6 @@
 package com.doublesymmetry.trackplayer.service
 
+import com.doublesymmetry.kotlinaudio.models.AudioPlayerState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -21,6 +22,17 @@ class CrossfadeBecomingNoisyTest {
         override fun unregister() {
             unregistrations += 1
         }
+    }
+
+    @Test
+    fun anUnplugPausesOnlyWhileThePlayerMeansToPlay() {
+        for (state in listOf(AudioPlayerState.PLAYING, AudioPlayerState.BUFFERING, AudioPlayerState.LOADING, AudioPlayerState.READY, AudioPlayerState.PAUSED)) {
+            assertTrue(state.name, CrossfadeBecomingNoisy.pausesOnUnplug(playWhenReady = true, state = state))
+        }
+        for (state in listOf(AudioPlayerState.IDLE, AudioPlayerState.STOPPED, AudioPlayerState.ENDED, AudioPlayerState.ERROR)) {
+            assertFalse(state.name, CrossfadeBecomingNoisy.pausesOnUnplug(playWhenReady = true, state = state))
+        }
+        assertFalse(CrossfadeBecomingNoisy.pausesOnUnplug(playWhenReady = false, state = AudioPlayerState.PAUSED))
     }
 
     @Test

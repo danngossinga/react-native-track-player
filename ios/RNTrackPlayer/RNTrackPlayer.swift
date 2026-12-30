@@ -297,9 +297,13 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
               AVAudioSession.RouteChangeReason(rawValue: rawReason) == .oldDeviceUnavailable else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.useOrchestratedCrossfade else { return }
-            IOSPlaybackLog.log("output went away: pause")
             self.withActivePlaybackBackendSerialized({ backend in
-                guard backend.kind == .pingPong else { return }
+                guard crossfadePausesOnUnplug(
+                    isCrossfade: backend.kind == .pingPong,
+                    playWhenReady: backend.publicPlayWhenReady,
+                    state: backend.playbackState.rawValue
+                ) else { return }
+                IOSPlaybackLog.log("output went away: pause")
                 backend.pause()
             }) { _ in }
         }
