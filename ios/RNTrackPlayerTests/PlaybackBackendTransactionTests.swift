@@ -6,10 +6,10 @@ final class PlaybackBackendTransactionTests: XCTestCase {
     // An unplug pauses the crossfade player only while it means to play (crossfadePausesOnUnplug).
 
     func testAnUnplugPausesTheCrossfadePlayerOnlyWhileItMeansToPlay() {
-        for state in ["playing", "buffering", "loading", "ready", "paused"] {
+        for state in ["playing", "buffering", "loading", "ready", "paused", "error"] {
             XCTAssertTrue(crossfadePausesOnUnplug(isCrossfade: true, playWhenReady: true, state: state), state)
         }
-        for state in ["none", "stopped", "ended", "error"] {
+        for state in ["none", "stopped", "ended"] {
             XCTAssertFalse(crossfadePausesOnUnplug(isCrossfade: true, playWhenReady: true, state: state), state)
         }
         XCTAssertFalse(crossfadePausesOnUnplug(isCrossfade: true, playWhenReady: false, state: "paused"))
