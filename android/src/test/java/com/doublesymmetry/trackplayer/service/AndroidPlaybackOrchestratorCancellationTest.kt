@@ -292,6 +292,36 @@ class AndroidPlaybackOrchestratorCancellationTest {
         }
     }
 
+    // Greptile (PR #37): a load of a song outside the queue that fails must still make it the
+    // active track before `playback-error`, or the app renews the link of the song before.
+    @Test
+    fun aLoadWhoseSongFailsMakesItTheActiveTrackBeforeTheError() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(backgroundScope, delegate, engineA, engineB)
+        try {
+            val items = testItems(2)
+            orchestrator.setQueue(listOf(items[0]))
+            orchestrator.play()
+            runCurrent()
+            delegate.activeTrackChanges.clear()
+            engineA.failNextPrepare = "android-io-bad-http-status" to "Response code: 410"
+            engineB.failNextPrepare = "android-io-bad-http-status" to "Response code: 410"
+
+            val failure = runCatching { orchestrator.load(items[1]) }.exceptionOrNull()
+            advanceTimeBy(300L)
+            runCurrent()
+
+            assertTrue(failure is RejectionException)
+            assertEquals(listOf(0), delegate.activeTrackChanges.map { it.index })
+            assertTrue(orchestrator.snapshot().currentItem === items[1])
+            assertEquals(listOf("android-io-bad-http-status" to "Response code: 410"), delegate.playbackErrors)
+        } finally {
+            orchestrator.release()
+        }
+    }
+
     @Test
     fun replacingQueueWithoutStableCurrentIdentityStopsAndClearsActiveTrack() = runTest {
         val engineA = FakeCrossfadeEngine("engineA")
