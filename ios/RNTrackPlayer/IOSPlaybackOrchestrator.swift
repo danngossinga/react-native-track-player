@@ -2074,7 +2074,9 @@ final class IOSPlaybackOrchestrator {
     /// (startSeamlessAdvanceIfDue).
     private func armSeamlessAdvanceIfDue() {
         if let armed = seamlessAdvance {
-            if armed.runId == runId, armed.fromIndex == currentIndex { return }
+            // Kept unless repeat one was chosen since (the end then restarts this song).
+            if armed.runId == runId, armed.fromIndex == currentIndex,
+               repeatModeRawValue() != Self.repeatTrack { return }
             activeEngine.clearBoundary()
             seamlessAdvance = nil
         }
@@ -2146,6 +2148,8 @@ final class IOSPlaybackOrchestrator {
               // The repeat mode may have changed during the wait (Codex): the next song must be
               // the one the advance was armed for.
               nextIndex(after: armed.fromIndex) == armed.toIndex,
+              // Repeat one chosen during the wait: the end restarts this song instead.
+              repeatModeRawValue() != Self.repeatTrack,
               activeEngine === outgoing,
               state == .playingSingle,
               playWhenReady,
@@ -2266,7 +2270,10 @@ final class IOSPlaybackOrchestrator {
         }
         if nearEnd {
             if repeatModeRawValue() == Self.repeatTrack {
-                // Repeat one: the same song again from its start, as the standard player does.
+                // Repeat one: the same song again from its start, as the standard player does. The
+                // saved position goes back to 0 first, so a later recovery does not resume at an
+                // older one (the load's own save skips a 0 over a saved position).
+                checkpoint(position: 0, reason: "repeat_one", force: true)
                 skip(to: currentIndex, initialTime: 0, reusePreparedStandby: false) { _ in }
             } else if let next = nextIndex(after: currentIndex) {
                 skip(to: next, initialTime: 0, reusePreparedStandby: false) { _ in }
