@@ -342,8 +342,9 @@ final class PingPongPlaybackBackend: IOSPlaybackBackendRouting {
 
     /// Removes the tracks after the one the orchestrator plays. (The old mirror used its
     /// own current index, which stayed on the first track after any skip.) With no
-    /// active track (queue set but not played yet, or stopped) nothing is removed, like
-    /// Android's `removeUpcoming` and the standard backend.
+    /// active track (queue set but not played yet) nothing is removed, like Android's
+    /// `removeUpcoming` and the standard backend. A stop keeps the active track, so the
+    /// tracks after it are removed then too, as on Android.
     func removeUpcomingTracks() {
         let currentIndex = orchestrator.currentIndex
         guard currentIndex >= 0 else { return }

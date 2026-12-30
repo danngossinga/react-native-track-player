@@ -264,12 +264,14 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
             XCTAssertEqual(ids(), ["ghost-b", "ghost-c"])
             XCTAssertEqual(orchestrator.queueSnapshot.map(playbackBackendTrackID), ids())
             // Stopped: the song stays the active one and the queue is kept, as with the standard
-            // backend (state "stopped", play() starts the same song again).
+            // backend (state "stopped", play() starts the same song again). The tracks after it
+            // are still upcoming, as on Android.
+            orchestrator.replaceQueue(backend.queue + [tracks[0]], currentIndex: 0)
             backend.stop()
-            XCTAssertEqual(orchestrator.currentIndex, 1)
+            XCTAssertEqual(orchestrator.currentIndex, 0)
             XCTAssertEqual(orchestrator.playbackState.rawValue, State.stopped.rawValue)
             backend.removeUpcomingTracks()
-            XCTAssertEqual(ids(), ["ghost-b", "ghost-c"])
+            XCTAssertEqual(ids(), ["ghost-b"])
 
             XCTAssertTrue(player.items.isEmpty, "The shared player must never hold the ping-pong queue")
             XCTAssertNil(player.currentItem, "The shared player must never load a ping-pong track")
@@ -1531,6 +1533,68 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertEqual(orchestrator.preparedStandbyPromotionCount, 1, "A song the standby does not hold loads as before")
         XCTAssertEqual(orchestrator.activeLoadCount, loadsBefore + 1)
         XCTAssertEqual(orchestrator.currentIndex, 0)
+    }
+
+    func test_stopKeepsTheSongAndPlayStartsItAgainFromItsStart() throws {
+        // Every transition mode runs on this player (smart-music-player PR 47): a stop must keep the
+        // song, report "stopped" and let play() start that same song from 0, like the standard
+        // backend and Android's orchestrator.
+        let url = try bundledAudioURL()
+        let orchestrator = IOSPlaybackOrchestrator()
+        let delegate = RecordingOrchestratorDelegate()
+        orchestrator.delegate = delegate
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        orchestrator.replaceQueue([
+            makeTrack(id: "stop-0", url: url, duration: 28.2),
+            makeTrack(id: "stop-1", url: url, duration: 28.2)
+        ], currentIndex: 1)
+        let playing = expectation(description: "second song playing")
+        orchestrator.play { _ in playing.fulfill() }
+        wait(for: [playing], timeout: 10)
+        let sought = expectation(description: "seek into the song")
+        orchestrator.seek(to: 5) { _ in sought.fulfill() }
+        wait(for: [sought], timeout: 10)
+
+        orchestrator.stop()
+        XCTAssertEqual(orchestrator.currentIndex, 1)
+        XCTAssertEqual(orchestrator.state, .stopped)
+        XCTAssertEqual(delegate.states.last, State.stopped.rawValue)
+
+        let replayed = expectation(description: "play after stop")
+        orchestrator.play { result in
+            if case .failure(let error) = result { XCTFail("Play after stop failed: \(error)") }
+            replayed.fulfill()
+        }
+        wait(for: [replayed], timeout: 10)
+        XCTAssertEqual(orchestrator.currentIndex, 1, "play() after a stop starts the same song")
+        XCTAssertLessThan(orchestrator.currentTime, 2, "play() after a stop starts the song from 0")
+        XCTAssertEqual(orchestrator.playbackState.rawValue, State.playing.rawValue)
+    }
+
+    func test_seekAfterStopLoadsTheSongAtThatPositionPaused() throws {
+        // After a stop nothing is loaded; a seek loads the song there, paused, like Android's seekTo
+        // and the standard backend (test_realStandardSeekAfterStopLoadsSilentlyBeforeSubsequentPlay).
+        let url = try bundledAudioURL()
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        orchestrator.replaceQueue([makeTrack(id: "stop-seek-0", url: url, duration: 28.2)], currentIndex: 0)
+        let playing = expectation(description: "song playing")
+        orchestrator.play { _ in playing.fulfill() }
+        wait(for: [playing], timeout: 10)
+        orchestrator.stop()
+
+        let sought = expectation(description: "seek after stop")
+        orchestrator.seek(to: 7) { result in
+            if case .failure(let error) = result { XCTFail("Seek after stop failed: \(error)") }
+            sought.fulfill()
+        }
+        wait(for: [sought], timeout: 10)
+        XCTAssertEqual(orchestrator.currentIndex, 0)
+        XCTAssertFalse(orchestrator.playWhenReady)
+        XCTAssertEqual(orchestrator.playbackState.rawValue, State.paused.rawValue)
+        XCTAssertEqual(orchestrator.currentTime, 7, accuracy: 1)
     }
 
     func test_skipToTheSongAlreadyPlayingGoesBackToItsStartWithoutLoadingAgain() throws {

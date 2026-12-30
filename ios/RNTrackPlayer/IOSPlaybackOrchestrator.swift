@@ -739,6 +739,12 @@ final class IOSPlaybackOrchestrator {
 
     func seek(to position: Double, completion: ((Result<Void, Error>) -> Void)? = nil) {
         IOSPlaybackLog.log("seek to=\(position) state=\(state)")
+        // After a stop nothing is loaded: load the song at the asked position, paused unless a play
+        // is wanted, like Android's seekTo (ensureActivePrepared) and the standard backend's reload.
+        if state == .stopped {
+            loadIndex(currentIndex, position: max(0, position), autoPlay: playWhenReady, completion: completion)
+            return
+        }
         if state == .crossfading || state == .pausedDuringCrossfade {
             promoteLogicalEngineAfterCrossfadeCancellation(errorCode: "seek")
         }
