@@ -1510,6 +1510,34 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertEqual(orchestrator.currentTime, 7, accuracy: 1)
     }
 
+    func test_aSeekBackToTheStartReportsZeroAtOnce() throws {
+        // A seek to 0 is a real position: the saved one moves to 0 too. Before, the save treated
+        // it as a load's passing zero and kept the old one, so until the engine moved past 0 the
+        // player reported the position before the seek (smart-music-player e2e
+        // NAV-PREVIOUS-DEFAULT-AFTER-THRESHOLD read 4 s right after "previous" restarted the song).
+        let url = try bundledAudioURL()
+        let orchestrator = IOSPlaybackOrchestrator()
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        orchestrator.replaceQueue([makeTrack(id: "seek-zero-0", url: url, duration: 28.2)], currentIndex: 0)
+        let playing = expectation(description: "song playing")
+        orchestrator.play { _ in playing.fulfill() }
+        wait(for: [playing], timeout: 10)
+        let atFour = expectation(description: "seek to 4")
+        orchestrator.seek(to: 4) { _ in atFour.fulfill() }
+        wait(for: [atFour], timeout: 10)
+        // Paused, the engine stays at 0 after the next seek: only the saved position could say 4.
+        orchestrator.pause()
+
+        let atZero = expectation(description: "seek to 0")
+        orchestrator.seek(to: 0) { result in
+            if case .failure(let error) = result { XCTFail("Seek to 0 failed: \(error)") }
+            atZero.fulfill()
+        }
+        wait(for: [atZero], timeout: 10)
+        XCTAssertEqual(orchestrator.currentTime, 0, accuracy: 0.1)
+    }
+
     func test_stopAfterTheActiveSongWasRemovedStillReportsStopped() {
         // smart-music-player's queue.remove(current, { ifCurrent: 'stop' }) sets the queue without
         // the song, then stops: Android and the standard backend report "stopped" (e2e

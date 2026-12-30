@@ -761,7 +761,9 @@ final class IOSPlaybackOrchestrator {
             guard self.operationRegistry.complete(ticket, perform: {
                 switch result {
                 case .success:
-                    self.checkpoint(position: position, reason: "seek")
+                    // A completed seek's position is real, 0 included (a restart by "previous"):
+                    // without force the save kept the older position as a load's passing zero.
+                    self.checkpoint(position: position, reason: "seek", force: true)
                     self.state = self.playWhenReady ? .playingSingle : .paused
                     if self.playWhenReady {
                         self.activeEngine.play(rate: self.rate)
