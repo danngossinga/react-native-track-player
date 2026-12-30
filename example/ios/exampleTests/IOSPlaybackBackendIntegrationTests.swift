@@ -1597,6 +1597,21 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertEqual(orchestrator.currentTime, 7, accuracy: 1)
     }
 
+    func test_stopAfterTheActiveSongWasRemovedStillReportsStopped() {
+        // smart-music-player's queue.remove(current, { ifCurrent: 'stop' }) sets the queue without
+        // the song, then stops: Android and the standard backend report "stopped" (e2e
+        // QUEUE-REMOVE-CURRENT-STOP), so this player does too.
+        let orchestrator = IOSPlaybackOrchestrator()
+        let delegate = RecordingOrchestratorDelegate()
+        orchestrator.delegate = delegate
+        orchestrator.replaceQueue([makeTrack(id: "removed-a"), makeTrack(id: "removed-b")], currentIndex: 0)
+        orchestrator.setQueue([makeTrack(id: "removed-b")])
+
+        orchestrator.stop()
+        XCTAssertEqual(orchestrator.playbackState.rawValue, State.stopped.rawValue)
+        XCTAssertEqual(delegate.states.last, State.stopped.rawValue)
+    }
+
     func test_seekAfterStopThenPauseStillLoadsTheSong() throws {
         // stop() then pause() reports paused (as on Android) with nothing loaded; the seek must
         // still load the song there instead of seeking an empty engine (fork PR 40 bot reviews).

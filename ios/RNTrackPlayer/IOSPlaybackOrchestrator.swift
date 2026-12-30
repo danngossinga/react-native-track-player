@@ -702,7 +702,9 @@ final class IOSPlaybackOrchestrator {
         // The song stays the active one (standard backend and Android keep it too): a stop is not
         // a queue change. Only the saved position goes, since play() starts it again from 0.
         checkpointStore.clear()
-        state = queue.indices.contains(currentIndex) ? .stopped : .idle
+        // Stopped even with no active song (a queue whose current song was just removed, then a
+        // stop): Android's orchestrator and the standard backend report "stopped" there too.
+        state = .stopped
         emitStateIfNeeded()
         refreshNowPlaying()
     }
@@ -743,7 +745,7 @@ final class IOSPlaybackOrchestrator {
         // is wanted, like Android's seekTo (ensureActivePrepared) and the standard backend's reload.
         // A pause after the stop turns the state to paused (as on Android) with the engine still
         // empty, so the engine itself is asked too (Codex and Greptile on fork PR 40).
-        if state == .stopped || (state == .paused && hasCurrentItem && !activeEngine.holdsItem) {
+        if hasCurrentItem && (state == .stopped || (state == .paused && !activeEngine.holdsItem)) {
             loadIndex(currentIndex, position: max(0, position), autoPlay: playWhenReady, completion: completion)
             return
         }
