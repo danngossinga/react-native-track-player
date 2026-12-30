@@ -456,13 +456,16 @@ internal class AndroidPlaybackOrchestrator private constructor(
             activeEngine.reset()
             standbyEngine.reset()
             setState(AndroidPlaybackOrchestratorState.LOADING)
+            // Announced before the load, as startTrackAt does: if the song fails, the
+            // `playback-error` that follows must name it as the active track, not the song before
+            // (an app renewing an expired link reads the active track; iOS makes it current too).
+            delegate.onActiveTrackChanged(0, null, 0L)
+            delegate.onNowPlayingChanged(0)
+            notifySnapshotChanged()
             reportedFailureEngine = null
             activeEngine.prepare(item, 0L, timeoutMs = prepareTimeoutMs(), ticket = ticket)
             ticket.ensureActive()
             activeEngine.setVolume(if (playWhenReady) volume else 0f)
-            delegate.onActiveTrackChanged(0, null, 0L)
-            delegate.onNowPlayingChanged(0)
-            notifySnapshotChanged()
             if (playWhenReady) {
                 activeEngine.play(rate)
                 awaitPlaybackStart(ticket)
