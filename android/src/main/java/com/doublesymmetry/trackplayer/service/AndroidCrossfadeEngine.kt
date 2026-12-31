@@ -1,5 +1,7 @@
 package com.doublesymmetry.trackplayer.service
 
+import com.doublesymmetry.kotlinaudio.models.MediaType
+
 import android.content.Context
 import android.net.Uri
 import android.util.Log
@@ -151,7 +153,11 @@ internal class AndroidCrossfadeEngine(
         get() = player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE
     private val httpDataSourceFactory = DefaultHttpDataSource.Factory()
     private val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
+    // A direct file the server refuses fails at once, as on iOS; a load with no answer still
+    // tries again (CrossfadeLoadErrorPolicy). Set before each load, read on ExoPlayer's thread.
+    @Volatile private var refusalEndsLoad = false
     private val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+        .setLoadErrorHandlingPolicy(CrossfadeLoadErrorPolicy { refusalEndsLoad })
     private var preparedItem: TrackAudioItem? = null
     private var preparedTrackKey: String? = null
     private var operationGeneration = 0L
@@ -376,6 +382,9 @@ internal class AndroidCrossfadeEngine(
     }
 
     private fun configureRequestOptions(item: TrackAudioItem) {
+        // HLS goes through the app's local proxy, which already tries the server again itself
+        // (smart-music-player maps bought songs to `hls`, 30 s previews to direct files).
+        refusalEndsLoad = item.type != MediaType.HLS
         val options = item.options
         httpDataSourceFactory.setDefaultRequestProperties(options?.headers ?: emptyMap())
         options?.userAgent?.takeIf { it.isNotBlank() }?.let {
