@@ -1720,6 +1720,35 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertTrue(orchestrator.playWhenReady)
     }
 
+    func test_theLockScreenIsToldTheRealRateOnceASeekPlaysAgain() throws {
+        // A seek while playing restarts AVPlayer fire-and-forget: it is often still waiting when the
+        // seek's own Now Playing update goes out (rate 0). The lock screen then froze its clock
+        // until another event (Dan's iPhone, a scrub on the lock screen). Once the engine really
+        // plays, the last update must carry the playing rate.
+        let url = try bundledAudioURL()
+        let orchestrator = IOSPlaybackOrchestrator()
+        let delegate = RecordingOrchestratorDelegate()
+        orchestrator.delegate = delegate
+        orchestrator.setVolume(0)
+        defer { orchestrator.stop() }
+        orchestrator.replaceQueue([makeTrack(id: "now-playing-0", url: url, duration: 28.2)], currentIndex: 0)
+        let playing = expectation(description: "song playing")
+        orchestrator.play { _ in playing.fulfill() }
+        wait(for: [playing], timeout: 10)
+
+        for position in [9.0, 3.0, 15.0] {
+            let sought = expectation(description: "seek to \(position)")
+            orchestrator.seek(to: position) { _ in sought.fulfill() }
+            wait(for: [sought], timeout: 10)
+            // Lets AVPlayer finish starting again and its change reach main.
+            let settled = expectation(description: "playing again after the seek")
+            settled.isInverted = true
+            wait(for: [settled], timeout: 1.5)
+            XCTAssertEqual(delegate.nowPlayingRates.last ?? 0, 1, accuracy: 0.01,
+                           "Now Playing after the seek to \(position) must carry the playing rate")
+        }
+    }
+
     func test_skipToTheSongAlreadyPlayingGoesBackToItsStartWithoutLoadingAgain() throws {
         // Time to sound (2026-12-07): replaying the same song used to reset both engines and load
         // it again; the active engine already holds it, so going back to the start is enough.
@@ -3391,7 +3420,12 @@ private final class RecordingOrchestratorDelegate: IOSPlaybackOrchestratorDelega
         onCrossfadeState?(state, errorCode)
     }
 
-    func playbackOrchestratorDidUpdateNowPlaying(_ orchestrator: IOSPlaybackOrchestrator) {}
+    /// The rate each Now Playing update published, in order.
+    var nowPlayingRates: [Float] = []
+
+    func playbackOrchestratorDidUpdateNowPlaying(_ orchestrator: IOSPlaybackOrchestrator) {
+        nowPlayingRates.append(orchestrator.nowPlayingPlaybackRate)
+    }
 
     var playbackErrors: [(code: String, message: String)] = []
     func playbackOrchestrator(_ orchestrator: IOSPlaybackOrchestrator, didFailPlayback code: String, message: String) {
