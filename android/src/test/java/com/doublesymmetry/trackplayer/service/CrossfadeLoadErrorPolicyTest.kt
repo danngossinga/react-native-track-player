@@ -1,6 +1,8 @@
 package com.doublesymmetry.trackplayer.service
 
+import com.doublesymmetry.kotlinaudio.models.MediaType
 import com.google.android.exoplayer2.C
+import com.google.android.exoplayer2.PlaybackException
 import com.google.android.exoplayer2.upstream.DataSpec
 import com.google.android.exoplayer2.upstream.HttpDataSource
 import com.google.android.exoplayer2.upstream.LoadErrorHandlingPolicy
@@ -28,7 +30,7 @@ class CrossfadeLoadErrorPolicyTest {
 
     private val dataSpec: DataSpec = withoutConstructor(DataSpec::class.java)
 
-    private fun secondFailure(error: java.io.IOException) = LoadErrorHandlingPolicy.LoadErrorInfo(
+    private fun secondFailure(error: IOException) = LoadErrorHandlingPolicy.LoadErrorInfo(
         withoutConstructor(LoadEventInfo::class.java),
         MediaLoadData(C.DATA_TYPE_MEDIA),
         error,
@@ -57,7 +59,7 @@ class CrossfadeLoadErrorPolicyTest {
         val timeout = HttpDataSource.HttpDataSourceException(
             SocketTimeoutException("read timed out"),
             dataSpec,
-            com.google.android.exoplayer2.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
             HttpDataSource.HttpDataSourceException.TYPE_READ
         )
         assertFalse(CrossfadeLoadErrorPolicy.serverRefused(timeout))
@@ -74,5 +76,22 @@ class CrossfadeLoadErrorPolicyTest {
     fun anHlsSongKeepsTheDefaultRetriesBecauseTheProxyAlreadyRetries() {
         val policy = CrossfadeLoadErrorPolicy { false }
         assertTrue(policy.getRetryDelayMsFor(secondFailure(refused(503))) > 0L)
+    }
+
+    @Test
+    fun onlyADirectFileFailsAtOnce() {
+        assertTrue(CrossfadeLoadErrorPolicy.refusalEndsLoadFor(MediaType.DEFAULT))
+        assertFalse(CrossfadeLoadErrorPolicy.refusalEndsLoadFor(MediaType.HLS))
+    }
+
+    @Test
+    fun aDirectFileWithNoAnswerIsStillAskedAgain() {
+        val timeout = HttpDataSource.HttpDataSourceException(
+            SocketTimeoutException("read timed out"),
+            dataSpec,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            HttpDataSource.HttpDataSourceException.TYPE_READ
+        )
+        assertEquals(1_000L, CrossfadeLoadErrorPolicy { true }.getRetryDelayMsFor(secondFailure(timeout)))
     }
 }

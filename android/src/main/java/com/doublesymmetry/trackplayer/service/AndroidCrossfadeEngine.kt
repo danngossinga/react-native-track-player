@@ -1,6 +1,5 @@
 package com.doublesymmetry.trackplayer.service
 
-import com.doublesymmetry.kotlinaudio.models.MediaType
 
 import android.content.Context
 import android.net.Uri
@@ -382,9 +381,9 @@ internal class AndroidCrossfadeEngine(
     }
 
     private fun configureRequestOptions(item: TrackAudioItem) {
-        // HLS goes through the app's local proxy, which already tries the server again itself
-        // (smart-music-player maps bought songs to `hls`, 30 s previews to direct files).
-        refusalEndsLoad = item.type != MediaType.HLS
+        // Also decides, before the load starts, whether a refusal ends it (direct files only:
+        // the local proxy's HLS answers count on the player asking again).
+        refusalEndsLoad = CrossfadeLoadErrorPolicy.refusalEndsLoadFor(item.type)
         val options = item.options
         httpDataSourceFactory.setDefaultRequestProperties(options?.headers ?: emptyMap())
         options?.userAgent?.takeIf { it.isNotBlank() }?.let {
