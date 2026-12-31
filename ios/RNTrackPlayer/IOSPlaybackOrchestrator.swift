@@ -342,6 +342,15 @@ final class IOSPlaybackOrchestrator {
             scheduledCrossfadeCancellationAfterClaimHook
         activeEngine = engineA
         standbyEngine = engineB
+        // The lock screen follows the sound: when the engine heard now starts or stops playing
+        // (a play or a seek that AVPlayer finished later, a stall), Now Playing is published
+        // again with its real rate, as the standard player's events do.
+        for engine in [engineA, engineB] {
+            engine.onPlayingChange = { [weak self] engine in
+                guard let self = self, engine === self.logicalEngine, self.hasCurrentItem else { return }
+                self.refreshNowPlaying()
+            }
+        }
     }
 
     var hasCurrentItem: Bool {

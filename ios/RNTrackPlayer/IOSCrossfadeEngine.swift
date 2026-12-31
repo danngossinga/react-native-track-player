@@ -110,6 +110,14 @@ final class IOSCrossfadeEngine {
     private var timeControlObservation: NSKeyValueObservation?
     /// Watches for the first `.playing` after a start to switch the item to its playing buffer.
     private var startSettleObservation: NSKeyValueObservation?
+    /// Called on main each time this engine starts or stops really playing (AVPlayer's
+    /// `timeControlStatus` reaching or leaving `.playing`), so the orchestrator can tell the lock
+    /// screen at once. A play is fire-and-forget: right after it, or after a seek, AVPlayer is often
+    /// still waiting, and the lock screen, told rate 0 then, froze its clock and bar until another
+    /// event (Dan's iPhone, 2026-12-31: a scrub on the lock screen froze the counter every other time).
+    var onPlayingChange: ((IOSCrossfadeEngine) -> Void)?
+    private var playingObservation: NSKeyValueObservation?
+    private var lastReportedPlaying = false
     private var timeoutWorkItem: DispatchWorkItem?
     private var generation = 0
     private let name: String
@@ -132,6 +140,15 @@ final class IOSCrossfadeEngine {
         player.automaticallyWaitsToMinimizeStalling = false
         player.actionAtItemEnd = .pause
         player.volume = 0
+        playingObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                let playing = self.isPlaying
+                guard playing != self.lastReportedPlaying else { return }
+                self.lastReportedPlaying = playing
+                self.onPlayingChange?(self)
+            }
+        }
 #if RNTP_E2E_PROBES
         Self.e2eRegistryLock.lock()
         Self.e2eRegistry[e2eIdentity] = WeakEngine(self)
