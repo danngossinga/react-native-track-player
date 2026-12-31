@@ -1179,6 +1179,39 @@ class PlayStartWaitTest {
         rig.orchestrator.release()
     }
 
+    @Test
+    fun duringAFadeTheLockScreenFollowsTheIncomingSong() = runTest {
+        // Like positionMs, the state shown during a fade is the incoming song's: a stall of the
+        // outgoing song leaves the clock running, a stall of the incoming one stops it (as on iOS).
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(2))
+        rig.orchestrator.play()
+        runCurrent()
+        supervisorScope {
+            val fade = async { rig.orchestrator.crossFade(5_000.0, 20.0, 1.0, 0.0) }
+            advanceTimeBy(200L)
+            runCurrent()
+            assertEquals(AndroidPlaybackOrchestratorState.CROSSFADING, rig.orchestrator.state)
+
+            rig.a.buffering = true
+            advanceTimeBy(500L)
+            runCurrent()
+            assertEquals(AudioPlayerState.PLAYING, rig.orchestrator.playbackState)
+
+            rig.a.buffering = false
+            rig.b.buffering = true
+            advanceTimeBy(500L)
+            runCurrent()
+            assertEquals(AudioPlayerState.BUFFERING, rig.orchestrator.playbackState)
+            assertEquals(AudioPlayerState.BUFFERING, rig.delegate.snapshotStates.last())
+
+            rig.b.buffering = false
+            advanceTimeBy(10_000L)
+            this@runTest.code(fade)
+        }
+        rig.orchestrator.release()
+    }
+
     private class Rig(private val scope: TestScope) {
         val delegate = Recorder()
         val a = Engine("engineA") { scope.currentTime }
