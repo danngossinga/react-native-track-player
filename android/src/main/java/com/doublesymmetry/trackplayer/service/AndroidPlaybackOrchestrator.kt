@@ -227,7 +227,10 @@ internal class AndroidPlaybackOrchestrator private constructor(
             ) {
                 return AudioPlayerState.PAUSED
             }
-            if (activeEngine.playbackState == Player.STATE_BUFFERING) return AudioPlayerState.BUFFERING
+            // During a fade the song shown is the incoming one (positionMs reads it too), so a stall
+            // of that song, not of the outgoing one, stops the lock screen clock, as on iOS.
+            val shownEngine = if (state == AndroidPlaybackOrchestratorState.CROSSFADING) standbyEngine else activeEngine
+            if (shownEngine.playbackState == Player.STATE_BUFFERING) return AudioPlayerState.BUFFERING
             if (playWhenReady) return AudioPlayerState.PLAYING
             return AudioPlayerState.PAUSED
         }
