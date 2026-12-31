@@ -130,6 +130,8 @@ internal class AndroidPlaybackOrchestrator private constructor(
     private var standbyEngine = engineB
     private var queue: List<TrackAudioItem> = emptyList()
     private var lastEmittedPlaybackState: AudioPlayerState? = null
+    /** The playback state of the last snapshot published (media surface), see monitorActiveEngine. */
+    private var lastSnapshotPlaybackState: AudioPlayerState? = null
     private var preloadJob: Job? = null
     private var standbyMaintenanceJob: Job? = null
     /** The seamless advance waiting for the end of the current song ([startSeamlessAdvanceIfDue]). */
@@ -1437,6 +1439,10 @@ internal class AndroidPlaybackOrchestrator private constructor(
     }
 
     private suspend fun monitorActiveEngine() {
+        // The lock screen follows the sound, as on iOS (IOSCrossfadeEngine.onPlayingChange): a stall
+        // or its end changes what the media surface shows (buffering, speed 0) with no orchestrator
+        // event, so the snapshot is published again when it differs from the last one.
+        if (playbackState != lastSnapshotPlaybackState) notifySnapshotChanged()
         if (reportActiveEngineFailure()) return
         if (state != AndroidPlaybackOrchestratorState.PLAYING_SINGLE || !playWhenReady) return
         startSeamlessAdvanceIfDue()
@@ -1767,7 +1773,9 @@ internal class AndroidPlaybackOrchestrator private constructor(
     }
 
     private fun notifySnapshotChanged() {
-        delegate.onSnapshotChanged(snapshot())
+        val value = snapshot()
+        lastSnapshotPlaybackState = value.playbackState
+        delegate.onSnapshotChanged(value)
     }
 
     internal companion object {
