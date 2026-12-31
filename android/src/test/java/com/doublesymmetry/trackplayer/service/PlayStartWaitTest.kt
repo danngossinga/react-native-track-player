@@ -825,6 +825,31 @@ class PlayStartWaitTest {
         rig.orchestrator.release()
     }
 
+    @Test
+    fun theLockScreenFollowsAStallAndItsEnd() = runTest {
+        // Same as iOS (IOSCrossfadeEngine.onPlayingChange): a stall mid-song and its end reach the
+        // media surface without any orchestrator event, so the lock screen stops its clock, then
+        // runs it again.
+        val rig = Rig(this)
+        rig.orchestrator.setQueue(rig.items(2))
+        rig.orchestrator.play()
+        runCurrent()
+        advanceTimeBy(500L)
+        runCurrent()
+        assertEquals(AudioPlayerState.PLAYING, rig.delegate.snapshotStates.last())
+
+        rig.a.buffering = true
+        advanceTimeBy(500L)
+        runCurrent()
+        assertEquals(AudioPlayerState.BUFFERING, rig.delegate.snapshotStates.last())
+
+        rig.a.buffering = false
+        advanceTimeBy(500L)
+        runCurrent()
+        assertEquals(AudioPlayerState.PLAYING, rig.delegate.snapshotStates.last())
+        rig.orchestrator.release()
+    }
+
     private class Rig(private val scope: TestScope) {
         val delegate = Recorder()
         val a = Engine("engineA") { scope.currentTime }
@@ -872,6 +897,8 @@ class PlayStartWaitTest {
         var playWhenReady = false
         var suppressed = false
         var ended = false
+        /** The player waits for data mid-song (a stall). */
+        var buffering = false
         var error: String? = null
         var failed = false
         /** How many times this player loaded a song. */
@@ -886,6 +913,7 @@ class PlayStartWaitTest {
             get() = when {
                 ended -> Player.STATE_ENDED
                 preparedItem == null -> Player.STATE_IDLE
+                buffering -> Player.STATE_BUFFERING
                 else -> Player.STATE_READY
             }
         override val currentVolume get() = volume
@@ -951,7 +979,12 @@ class PlayStartWaitTest {
         ) { crossfades += state to errorCode }
         override fun onNowPlayingChanged(index: Int) = Unit
         override fun onPlaybackError(code: String, message: String?) = fail("No playback error event on iOS: $code")
-        override fun onSnapshotChanged(snapshot: AndroidPlaybackSnapshot) { lastTitle = snapshot.currentItem?.title }
+        /** The playback state of each snapshot the media surface got, in order. */
+        val snapshotStates = mutableListOf<AudioPlayerState>()
+        override fun onSnapshotChanged(snapshot: AndroidPlaybackSnapshot) {
+            lastTitle = snapshot.currentItem?.title
+            snapshotStates += snapshot.playbackState
+        }
     }
 
     private companion object {

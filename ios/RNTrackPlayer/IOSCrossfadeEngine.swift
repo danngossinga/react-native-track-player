@@ -106,14 +106,16 @@ final class IOSCrossfadeEngine {
     private var timeControlObservation: NSKeyValueObservation?
     /// Watches for the first `.playing` after a start to switch the item to its playing buffer.
     private var startSettleObservation: NSKeyValueObservation?
-    /// Called on main each time this engine starts or stops really playing (AVPlayer's
-    /// `timeControlStatus` reaching or leaving `.playing`), so the orchestrator can tell the lock
+    /// Called on main each time this engine's AVPlayer `timeControlStatus` changes (it starts,
+    /// waits or stops really playing), so the orchestrator can tell the lock
     /// screen at once. A play is fire-and-forget: right after it, or after a seek, AVPlayer is often
     /// still waiting, and the lock screen, told rate 0 then, froze its clock and bar until another
     /// event (Dan's iPhone, 2026-12-31: a scrub on the lock screen froze the counter every other time).
+    /// Every change is passed on, with no dedupe here: a dedupe that re-reads the state later could
+    /// swallow a quick playing-waiting-playing and leave rate 0 (review of fork PR 43); the module
+    /// already merges Now Playing updates within one main-queue turn.
     var onPlayingChange: ((IOSCrossfadeEngine) -> Void)?
     private var playingObservation: NSKeyValueObservation?
-    private var lastReportedPlaying = false
     private var timeoutWorkItem: DispatchWorkItem?
     private var generation = 0
     private let name: String
@@ -131,9 +133,6 @@ final class IOSCrossfadeEngine {
         playingObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                let playing = self.isPlaying
-                guard playing != self.lastReportedPlaying else { return }
-                self.lastReportedPlaying = playing
                 self.onPlayingChange?(self)
             }
         }
