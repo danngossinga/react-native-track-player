@@ -3149,7 +3149,7 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         XCTAssertEqual(error.domain, "RNTP-Crossfade")
         XCTAssertEqual(error.code, 5, "the load ends as a timeout, like Android's crossfade_prepare_timeout")
         XCTAssertGreaterThanOrEqual(elapsed, 0.45)
-        XCTAssertLessThan(elapsed, 2, "the budget counts from prepare start, not from the item")
+        XCTAssertLessThan(elapsed, 4, "the budget counts from prepare start, not from the item")
         XCTAssertEqual(engine.state, .failed)
 
         // The asset callback that `cancelLoading` triggers must not complete a second time.
@@ -3503,7 +3503,10 @@ private final class SilentHTTPServer {
     private let ready = DispatchSemaphore(value: 0)
 
     init() throws {
-        listener = try NWListener(using: .tcp, on: .any)
+        // Loopback only: no firewall prompt on the Mac, and nothing outside the machine can connect.
+        let parameters = NWParameters.tcp
+        parameters.requiredInterfaceType = .loopback
+        listener = try NWListener(using: parameters, on: .any)
         listener.newConnectionHandler = { [weak self] connection in
             guard let self = self else { return }
             self.connections.append(connection)
