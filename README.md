@@ -64,8 +64,8 @@ Added fork surface:
 - `setupPlayer({ crossfade: true })` enables the fork crossfade path.
 - `prepareTimeoutMs` (`setupPlayer` and `updateOptions`, default 5000): how long
   the crossfade path waits for a track to become ready before it fails. Android
-  bounds the whole load and every seek. iOS bounds the wait from a playable
-  asset to a ready item; a backend switch and the play used to resume after an
+  bounds the whole load and every seek. iOS bounds the load from its start
+  until the item is ready (not the seek that follows); a backend switch and the play used to resume after an
   interruption wait at least this long plus 5 s (at least 10 s). A new value applies to
   the next load at once. Left out, the current value is kept. Other options
   left out of an `updateOptions` call (capabilities, progress interval…) are

@@ -251,15 +251,21 @@ final class IOSCrossfadeEngine {
         let currentGeneration = generation
         let asset = AVURLAsset(url: track.url.value, options: track.getAssetOptions())
         pendingAsset = asset
-        // One time budget for the whole load, counted from here like Android's prepare: the asset
-        // stage below used to have no limit, and a stuck `playable` load once kept a preview
-        // loading ~13 s before the item's own 5 s even started (DJE-350).
+        // One time budget for the asset stage and the item wait, counted from here like Android's
+        // prepare (the seek and preroll after it keep their own waits). The asset stage used to
+        // have no limit, and a stuck `playable` load once kept a preview loading ~13 s before the
+        // item's own 5 s even started (DJE-350).
         let deadline = DispatchTime.now() + .milliseconds(prepareTimeoutMs())
         var assetStageTimedOut = false
-        let assetTimeout = DispatchWorkItem { [weak self] in
+        // Declared before the work item so both paths can compare the shared timeout slot with it;
+        // each path sets it to nil, which also breaks the item -> closure -> item reference (the
+        // asset callback always comes, `cancelLoading` included, so a cancelled item is freed too).
+        var assetTimeout: DispatchWorkItem?
+        let assetTimeoutWork = DispatchWorkItem { [weak self] in
+            defer { assetTimeout = nil }
             guard let self = self, self.generation == currentGeneration else { return }
             assetStageTimedOut = true
-            self.timeoutWorkItem = nil
+            if self.timeoutWorkItem === assetTimeout { self.timeoutWorkItem = nil }
             self.pendingAsset?.cancelLoading()
             self.pendingAsset = nil
             self.state = .failed
@@ -270,14 +276,17 @@ final class IOSCrossfadeEngine {
                 userInfo: [NSLocalizedDescriptionKey: "Crossfade engine did not become ready."]
             )))
         }
-        timeoutWorkItem = assetTimeout
-        DispatchQueue.main.asyncAfter(deadline: deadline, execute: assetTimeout)
+        assetTimeout = assetTimeoutWork
+        timeoutWorkItem = assetTimeoutWork
+        DispatchQueue.main.asyncAfter(deadline: deadline, execute: assetTimeoutWork)
 
         asset.loadValuesAsynchronously(forKeys: ["playable"]) { [weak self] in
             DispatchQueue.main.async {
+                assetTimeout = nil
                 guard let self = self, self.generation == currentGeneration, !assetStageTimedOut else { return }
-                assetTimeout.cancel()
-                self.timeoutWorkItem = nil
+                assetTimeoutWork.cancel()
+                // The slot is shared with other waits: only clear it when it still holds this one.
+                if self.timeoutWorkItem === assetTimeoutWork { self.timeoutWorkItem = nil }
                 IOSPlaybackLog.log("\(self.name) asset loaded")
 
                 var assetError: NSError?

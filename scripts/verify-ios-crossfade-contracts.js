@@ -312,11 +312,18 @@ assert(
 );
 
 // The crossfade engines' load timeout is the app's `prepareTimeoutMs`, never a fixed number.
+// One budget counts from prepare start and covers the asset stage and the item wait (DJE-350):
+// the item wait schedules on that deadline, never on a fresh `.now() +` delay.
+const enginePrepare = section(engine, 'func prepare(track: Track,', 'func seek(to position: Double');
 const waitForReadyItem = section(engine, 'private func waitForReadyItem(', 'private func waitForPlaying(');
 assert(
-  waitForReadyItem.includes('.milliseconds(prepareTimeoutMs())') &&
-    !/\.milliseconds\(\d+\)/.test(waitForReadyItem),
-  'iOS engine ready wait must use the prepareTimeoutMs provider, not a fixed delay.'
+  enginePrepare.includes('let deadline = DispatchTime.now() + .milliseconds(prepareTimeoutMs())') &&
+    enginePrepare.includes('DispatchQueue.main.asyncAfter(deadline: deadline, execute: assetTimeoutWork)') &&
+    enginePrepare.includes('waitForReadyItem(item: item, generation: currentGeneration, deadline: deadline)') &&
+    waitForReadyItem.includes('DispatchQueue.main.asyncAfter(deadline: deadline, execute: timeout)') &&
+    !waitForReadyItem.includes('.now() +') &&
+    !/\.milliseconds\(\d+\)/.test(enginePrepare + waitForReadyItem),
+  'iOS engine load must use one prepareTimeoutMs budget from prepare start, not a fixed or fresh delay.'
 );
 // Parser, stored setting and step formula live in PlaybackBackend.swift, tested by RNTrackPlayerTests.
 assert(

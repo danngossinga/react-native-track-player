@@ -1,6 +1,7 @@
 import XCTest
 import AVFoundation
 import MediaPlayer
+import Network
 import React
 @testable import SwiftAudioEx
 @testable import react_native_track_player
@@ -3119,6 +3120,65 @@ final class IOSPlaybackBackendIntegrationTests: XCTestCase {
         player.event.seek.removeListener(observer)
     }
 
+    /// DJE-350: a server that accepts the connection and never answers keeps the asset's
+    /// `playable` load waiting. The load now fails at `prepareTimeoutMs` counted from prepare
+    /// start (like Android), once, with the timeout code, instead of waiting without a limit.
+    func test_enginePrepareFailsAtItsBudgetWhenTheServerNeverAnswers() throws {
+        let server = try SilentHTTPServer()
+        defer { server.stop() }
+        let port = try XCTUnwrap(server.waitForPort(timeout: 5), "silent server did not start")
+        let url = try XCTUnwrap(URL(string: "http://localhost:\(port)/silent.m4a"))
+        let engine = IOSCrossfadeEngine(name: "silent-server")
+        engine.prepareTimeoutMs = { 500 }
+
+        let failed = expectation(description: "prepare failed")
+        let result = ObjectBox<Result<Void, Error>>()
+        var completions = 0
+        let startedAt = Date()
+        var elapsed: TimeInterval = 0
+        engine.prepare(track: makeTrack(id: "silent", url: url, duration: 30), position: 0) {
+            completions += 1
+            elapsed = Date().timeIntervalSince(startedAt)
+            result.value = $0
+            failed.fulfill()
+        }
+        wait(for: [failed], timeout: 5)
+        guard case .failure(let error as NSError) = try XCTUnwrap(result.value) else {
+            return XCTFail("a server that never answers must fail the load")
+        }
+        XCTAssertEqual(error.domain, "RNTP-Crossfade")
+        XCTAssertEqual(error.code, 5, "the load ends as a timeout, like Android's crossfade_prepare_timeout")
+        XCTAssertGreaterThanOrEqual(elapsed, 0.45)
+        XCTAssertLessThan(elapsed, 2, "the budget counts from prepare start, not from the item")
+        XCTAssertEqual(engine.state, .failed)
+
+        // The asset callback that `cancelLoading` triggers must not complete a second time.
+        let settled = expectation(description: "late callbacks drained")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { settled.fulfill() }
+        wait(for: [settled], timeout: 3)
+        XCTAssertEqual(completions, 1)
+    }
+
+    /// A reset before the budget ends (a new load, a stop) cancels the asset-stage timeout: the
+    /// abandoned load never completes, so it cannot fail the engine's next load.
+    func test_enginePrepareResetBeforeItsBudgetNeverCompletes() throws {
+        let server = try SilentHTTPServer()
+        defer { server.stop() }
+        let port = try XCTUnwrap(server.waitForPort(timeout: 5), "silent server did not start")
+        let url = try XCTUnwrap(URL(string: "http://localhost:\(port)/silent.m4a"))
+        let engine = IOSCrossfadeEngine(name: "silent-reset")
+        engine.prepareTimeoutMs = { 500 }
+
+        let completed = expectation(description: "abandoned prepare completed")
+        completed.isInverted = true
+        engine.prepare(track: makeTrack(id: "silent-reset", url: url, duration: 30), position: 0) { _ in
+            completed.fulfill()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { engine.reset() }
+        wait(for: [completed], timeout: 1.5)
+        XCTAssertEqual(engine.state, .idle)
+    }
+
     private func makeTrack(id: String) -> Track {
         return Track(dictionary: [
             "id": id,
@@ -3430,5 +3490,44 @@ private final class RecordingOrchestratorDelegate: IOSPlaybackOrchestratorDelega
     var playbackErrors: [(code: String, message: String)] = []
     func playbackOrchestrator(_ orchestrator: IOSPlaybackOrchestrator, didFailPlayback code: String, message: String) {
         playbackErrors.append((code: code, message: message))
+    }
+}
+
+/// A local HTTP server that accepts every connection and never answers (DJE-350): the asset's
+/// `playable` load then waits for bytes that never come, like a phone in front of a silent server.
+/// Connections are kept open until `stop()`, so the client sees silence rather than a reset.
+private final class SilentHTTPServer {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "silent-http-server")
+    private var connections: [NWConnection] = []
+    private let ready = DispatchSemaphore(value: 0)
+
+    init() throws {
+        listener = try NWListener(using: .tcp, on: .any)
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self = self else { return }
+            self.connections.append(connection)
+            connection.start(queue: self.queue)
+            // Read the request so the client's send completes, then say nothing.
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { _, _, _, _ in }
+        }
+        listener.stateUpdateHandler = { [weak self] state in
+            if case .ready = state { self?.ready.signal() }
+        }
+        listener.start(queue: queue)
+    }
+
+    /// The port the system gave, once the listener is ready; nil if it did not start in time.
+    func waitForPort(timeout: TimeInterval) -> UInt16? {
+        guard ready.wait(timeout: .now() + timeout) == .success else { return nil }
+        return listener.port?.rawValue
+    }
+
+    func stop() {
+        queue.sync {
+            connections.forEach { $0.cancel() }
+            connections.removeAll()
+        }
+        listener.cancel()
     }
 }
