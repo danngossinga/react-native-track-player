@@ -251,10 +251,34 @@ final class IOSCrossfadeEngine {
         let currentGeneration = generation
         let asset = AVURLAsset(url: track.url.value, options: track.getAssetOptions())
         pendingAsset = asset
+        // One time budget for the whole load, counted from here like Android's prepare: the asset
+        // stage below used to have no limit, and a stuck `playable` load once kept a preview
+        // loading ~13 s before the item's own 5 s even started (DJE-350).
+        let deadline = DispatchTime.now() + .milliseconds(prepareTimeoutMs())
+        var assetStageTimedOut = false
+        let assetTimeout = DispatchWorkItem { [weak self] in
+            guard let self = self, self.generation == currentGeneration else { return }
+            assetStageTimedOut = true
+            self.timeoutWorkItem = nil
+            self.pendingAsset?.cancelLoading()
+            self.pendingAsset = nil
+            self.state = .failed
+            IOSPlaybackLog.log("\(self.name) asset ready timeout")
+            completion(.failure(NSError(
+                domain: "RNTP-Crossfade",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "Crossfade engine did not become ready."]
+            )))
+        }
+        timeoutWorkItem = assetTimeout
+        DispatchQueue.main.asyncAfter(deadline: deadline, execute: assetTimeout)
 
         asset.loadValuesAsynchronously(forKeys: ["playable"]) { [weak self] in
             DispatchQueue.main.async {
-                guard let self = self, self.generation == currentGeneration else { return }
+                guard let self = self, self.generation == currentGeneration, !assetStageTimedOut else { return }
+                assetTimeout.cancel()
+                self.timeoutWorkItem = nil
+                IOSPlaybackLog.log("\(self.name) asset loaded")
 
                 var assetError: NSError?
                 let status = asset.statusOfValue(forKey: "playable", error: &assetError)
@@ -291,7 +315,7 @@ final class IOSCrossfadeEngine {
                 self.player.replaceCurrentItem(with: item)
                 self.player.volume = 0
 
-                self.waitForReadyItem(item: item, generation: currentGeneration) { [weak self] result in
+                self.waitForReadyItem(item: item, generation: currentGeneration, deadline: deadline) { [weak self] result in
                     guard let self = self, self.generation == currentGeneration else { return }
                     switch result {
                     case .failure(let error):
@@ -474,6 +498,7 @@ final class IOSCrossfadeEngine {
     private func waitForReadyItem(
         item: AVPlayerItem,
         generation: Int,
+        deadline: DispatchTime,
         completion: @escaping (Result<Void, Error>) -> Void
     ) {
         var didComplete = false
@@ -522,7 +547,8 @@ final class IOSCrossfadeEngine {
             )))
         }
         timeoutWorkItem = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(prepareTimeoutMs()), execute: timeout)
+        // The rest of the budget `prepare` started, not a fresh one: the asset stage already used part of it.
+        DispatchQueue.main.asyncAfter(deadline: deadline, execute: timeout)
     }
 
     private func waitForPlaying(
