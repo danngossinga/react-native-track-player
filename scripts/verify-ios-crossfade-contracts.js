@@ -311,6 +311,52 @@ assert(
   'iOS pingPong must publish every playWhenReady change, even one without a state change (play() on an empty queue).'
 );
 
+// A lock-screen scrub holds the counter at the released point (rate 0) before the seek comes
+// back from JavaScript; without it the lock screen ran on to 41 then stepped back to 40.
+const remoteSeekHandler = section(
+  read('ios/RNTrackPlayer/RNTrackPlayer.swift'),
+  'source.remoteCommandController.handleChangePlaybackPositionCommand',
+  'source.remoteCommandController.handleNextTrackCommand'
+);
+assert(
+  remoteSeekHandler.includes('NowPlayingInfoProperty.elapsedPlaybackTime(event.positionTime)') &&
+    remoteSeekHandler.includes('NowPlayingInfoProperty.playbackRate(0)') &&
+    remoteSeekHandler.indexOf('playbackRate(0)') < remoteSeekHandler.indexOf('.RemoteSeek') &&
+    remoteSeekHandler.includes('kind == .pingPong') &&
+    remoteSeekHandler.includes('[weak self, weak source]') &&
+    remoteSeekHandler.includes('playStartTimeout.milliseconds'),
+  'iOS remote seek must hold the lock screen at the released point with rate 0 (pingPong only, source held weakly, true state published again after playStartTimeoutMs) before asking JavaScript to seek.'
+);
+// While a seek runs, the position read everywhere is the asked one (Android: positionMs in SEEKING).
+const orchestratorSeek = section(orchestrator, 'func seek(to position: Double,', 'func seek(by offset: Double,');
+assert(
+  orchestrator.includes('if state == .seeking, let seekTarget {') &&
+    orchestratorSeek.indexOf('seekTarget = max(0, position)') >= 0 &&
+    orchestratorSeek.indexOf('seekTarget = max(0, position)') < orchestratorSeek.indexOf('state = .seeking'),
+  'iOS orchestrator must report the seek target as its position while seeking.'
+);
+// A progress tick before JavaScript's seek arrives keeps the released point (Pullfrog on Djeeloo
+// PR 573): updateNowPlayingForOrchestrator reads the held point, and seekTo clears it.
+{
+  const nowPlaying = section(player, 'private func updateNowPlayingForOrchestrator(', '\n}\n');
+  const seekTo = section(player, 'public func seekTo(time: Double,', 'public func seekBy(');
+  assert(
+    nowPlaying.includes('pendingRemoteSeek') && nowPlaying.includes('playbackRate(held == nil ?') &&
+      seekTo.indexOf('pendingRemoteSeek = nil') >= 0 &&
+      seekTo.indexOf('pendingRemoteSeek = nil') < seekTo.indexOf('backend.seek(to: time'),
+    'iOS must keep a lock-screen drag\'s released point until the JavaScript seek arrives.'
+  );
+}
+
+// A seek after a stop loads the song at the target; while it loads, the target is the position
+// read (Greptile on fork PR 46; Android reads its seek target in LOADING).
+assert(
+  orchestratorSeek.indexOf('pendingRecoveryPosition = max(0, position)') >= 0 &&
+    orchestratorSeek.indexOf('pendingRecoveryPosition = max(0, position)') <
+      orchestratorSeek.indexOf('loadIndex(currentIndex, position: max(0, position), autoPlay: playWhenReady'),
+  'iOS seek after a stop must report the target while the song loads.'
+);
+
 // The crossfade engines' load timeout is the app's `prepareTimeoutMs`, never a fixed number.
 // One budget counts from prepare start and covers the asset stage and the item wait (DJE-350):
 // the item wait schedules on that deadline, never on a fresh `.now() +` delay.

@@ -96,6 +96,81 @@ class AndroidPlaybackOrchestratorCancellationTest {
         assertTrue(resolved === previousTrack)
     }
 
+    // Djeeloo 2027-01-02 (lock screen): while a seek runs, the media session and progress read the
+    // asked position, not the one the song is leaving (the session showed it at speed 0 until the
+    // seek ended). iOS does the same through `currentTime`.
+    @Test
+    fun aSeekPublishesItsTargetWhileItRuns() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            delegate,
+            engineA,
+            engineB
+        )
+        try {
+            orchestrator.setQueue(testItems(1))
+            orchestrator.play()
+            engineA.positionSource = { 12_000L }
+            delegate.snapshots.clear()
+
+            orchestrator.seekTo(40_000L)
+
+            val seeking = delegate.snapshots.filter {
+                it.orchestratorState == AndroidPlaybackOrchestratorState.SEEKING
+            }
+            assertTrue(seeking.isNotEmpty())
+            assertTrue(seeking.all { it.positionMs == 40_000L })
+        } finally {
+            orchestrator.release()
+        }
+    }
+
+    // Greptile on fork PR 46: a seek after a stop prepares the song again first (LOADING), where
+    // the engine reports its reset position (0 here); the target is published then too. A later
+    // LOADING that is not a seek (a play after another stop) reads the engine again.
+    @Test
+    fun aSeekAfterAStopPublishesItsTargetWhileTheSongLoads() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            delegate,
+            engineA,
+            engineB
+        )
+        try {
+            orchestrator.setQueue(testItems(1))
+            orchestrator.play()
+            orchestrator.stop()
+            engineA.positionSource = { 0L }
+            delegate.snapshots.clear()
+
+            orchestrator.seekTo(40_000L)
+
+            val loading = delegate.snapshots.filter {
+                it.orchestratorState == AndroidPlaybackOrchestratorState.LOADING
+            }
+            assertTrue(loading.isNotEmpty())
+            assertTrue(loading.all { it.positionMs == 40_000L })
+
+            orchestrator.stop()
+            delegate.snapshots.clear()
+            orchestrator.play()
+
+            val loadingAgain = delegate.snapshots.filter {
+                it.orchestratorState == AndroidPlaybackOrchestratorState.LOADING
+            }
+            assertTrue(loadingAgain.isNotEmpty())
+            assertTrue(loadingAgain.all { it.positionMs == 0L })
+        } finally {
+            orchestrator.release()
+        }
+    }
+
     @Test
     fun remappingRetainedActiveTrackPublishesItsNewIndexExactlyOnce() = runTest {
         val engineA = FakeCrossfadeEngine("engineA")

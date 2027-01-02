@@ -213,6 +213,8 @@ final class IOSPlaybackOrchestrator {
     private let checkpointStore = PlaybackCheckpointStore()
     private var lastKnownState: State = .none
     private var pendingRecoveryPosition: Double?
+    /// The position the running seek asked for; `currentTime` reports it while `.seeking`.
+    private var seekTarget: Double?
     /// The run whose load left the active engine prepared and paused, never played since and
     /// with no system event (interruption, route change, media reset) since. A play from that
     /// state starts the prepared item instead of loading it again, as Android does
@@ -363,6 +365,12 @@ final class IOSPlaybackOrchestrator {
     }
 
     var currentTime: Double {
+        // During a seek the engine still reports where it was; the lock screen, progress events
+        // and a relative seek read the asked position instead (set by each seek, read only in
+        // `.seeking`, so it never needs clearing), like Android's `positionMs`.
+        if state == .seeking, let seekTarget {
+            return seekTarget
+        }
         let livePosition = logicalEngine.currentTime
         if livePosition > 0 {
             pendingRecoveryPosition = nil
@@ -762,6 +770,10 @@ final class IOSPlaybackOrchestrator {
         // A pause after the stop turns the state to paused (as on Android) with the engine still
         // empty, so the engine itself is asked too (Codex and Greptile on fork PR 40).
         if hasCurrentItem && (state == .stopped || (state == .paused && !activeEngine.holdsItem)) {
+            // While it loads, the lock screen and progress read the asked position, not the empty
+            // engine's 0 or the stop's checkpoint (as the recovery path does; Android reads its
+            // seek target in LOADING the same way, Greptile on fork PR 46).
+            pendingRecoveryPosition = max(0, position)
             loadIndex(currentIndex, position: max(0, position), autoPlay: playWhenReady, completion: completion)
             return
         }
@@ -789,6 +801,7 @@ final class IOSPlaybackOrchestrator {
                 "Playback seek was cancelled by \(reason)."
             )))
         }
+        seekTarget = max(0, position)
         state = .seeking
         emitStateIfNeeded()
         seekOperation(activeEngine, position) { [weak self, completionGate] result in
