@@ -335,6 +335,19 @@ assert(
     orchestratorSeek.indexOf('seekTarget = max(0, position)') < orchestratorSeek.indexOf('state = .seeking'),
   'iOS orchestrator must report the seek target as its position while seeking.'
 );
+// A progress tick before JavaScript's seek arrives keeps the released point (Pullfrog on Djeeloo
+// PR 573): updateNowPlayingForOrchestrator reads the held point, and seekTo clears it.
+{
+  const nowPlaying = section(player, 'private func updateNowPlayingForOrchestrator(', '\n}\n');
+  const seekTo = section(player, 'public func seekTo(time: Double,', 'public func seekBy(');
+  assert(
+    nowPlaying.includes('pendingRemoteSeek') && nowPlaying.includes('playbackRate(held == nil ?') &&
+      seekTo.indexOf('pendingRemoteSeek = nil') >= 0 &&
+      seekTo.indexOf('pendingRemoteSeek = nil') < seekTo.indexOf('backend.seek(to: time'),
+    'iOS must keep a lock-screen drag\'s released point until the JavaScript seek arrives.'
+  );
+}
+
 // A seek after a stop loads the song at the target; while it loads, the target is the position
 // read (Greptile on fork PR 46; Android reads its seek target in LOADING).
 assert(

@@ -99,6 +99,10 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     private var shouldResumePlaybackAfterInterruptionEnds: Bool = false
     private var crossfadeEnabled: Bool = false
     private var autoUpdateNowPlayingInfo: Bool = true
+    /// A lock-screen drag's released point, held on Now Playing until JavaScript's seek arrives
+    /// (`hold` numbers the drags, so only the latest one's recheck clears it; main thread only).
+    private var pendingRemoteSeek: (hold: Int, index: Int, position: Double)?
+    private var remoteSeekHolds = 0
     private var forwardJumpInterval: NSNumber? = nil;
     private var backwardJumpInterval: NSNumber? = nil;
     private var configuredCapabilityValues: Set<String> = []
@@ -851,14 +855,23 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
             // would stay. If JavaScript never seeks, the true state is published again after
             // `playStartTimeoutMs` (the app's bound on playback starting), so rate 0 cannot stay
             // while the sound plays (fork PR 43).
+            // The released point is also kept (`pendingRemoteSeek`) until JavaScript's seek
+            // arrives: a progress tick or another republish in that gap would otherwise publish
+            // the old position with the playing rate, and the counter would step back (Pullfrog on
+            // Djeeloo PR 573). Only the latest drag's recheck clears it.
             if kind == .pingPong, self.autoUpdateNowPlayingInfo, let source {
                 source.nowPlayingInfoController.set(keyValues: [
                     NowPlayingInfoProperty.elapsedPlaybackTime(event.positionTime),
                     NowPlayingInfoProperty.playbackRate(0)
                 ])
+                self.remoteSeekHolds += 1
+                let hold = self.remoteSeekHolds
+                self.pendingRemoteSeek = (hold: hold, index: self.playbackOrchestrator.currentIndex, position: event.positionTime)
                 let recheck = TimeInterval(self.playStartTimeout.milliseconds) / 1000
                 DispatchQueue.main.asyncAfter(deadline: .now() + recheck) { [weak self] in
-                    guard let self, isAuthoritative() else { return }
+                    guard let self, self.pendingRemoteSeek?.hold == hold else { return }
+                    self.pendingRemoteSeek = nil
+                    guard isAuthoritative() else { return }
                     self.updateNowPlayingForOrchestrator()
                 }
             }
@@ -1720,7 +1733,10 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
     public func seekTo(time: Double, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) {
         if (rejectWhenNotInitialized(reject: reject)) { return }
 
-        withActivePlaybackBackendAsync({ backend, completion in
+        withActivePlaybackBackendAsync({ [weak self] backend, completion in
+            // The seek a lock-screen drag was waiting for: from here the orchestrator reports
+            // its target itself (`seekTarget`), so the held point is no longer needed.
+            self?.pendingRemoteSeek = nil
             backend.seek(to: time, completion: completion)
         }) { result in
             switch result {
@@ -2456,7 +2472,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         let track = queue[index]
 
         var metadata = track.toObject()
-        metadata["elapsedTime"] = source.currentTime
+        metadata["elapsedTime"] = pendingRemoteSeek.flatMap { $0.index == index ? $0.position : nil } ?? source.currentTime
         if metadata["duration"] == nil, source.duration > 0 {
             metadata["duration"] = source.duration
         }
@@ -2469,9 +2485,12 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
         // the centre could be overwritten by a later controller write without the rate (the
         // artwork now comes from a cache, right after the metadata), leaving the lock screen
         // with no playback rate after a resume.
+        // A lock-screen drag whose seek has not arrived from JavaScript yet keeps the released
+        // point, with rate 0 (see handleChangePlaybackPositionCommand), on the same song only.
+        let held = pendingRemoteSeek.flatMap { $0.index == index ? $0.position : nil }
         var timing: [NowPlayingInfoKeyValue] = [
-            NowPlayingInfoProperty.elapsedPlaybackTime(source.currentTime),
-            NowPlayingInfoProperty.playbackRate(Double(source.nowPlayingPlaybackRate))
+            NowPlayingInfoProperty.elapsedPlaybackTime(held ?? source.currentTime),
+            NowPlayingInfoProperty.playbackRate(held == nil ? Double(source.nowPlayingPlaybackRate) : 0)
         ]
         if source.duration > 0 {
             timing.append(MediaItemProperty.duration(source.duration))
