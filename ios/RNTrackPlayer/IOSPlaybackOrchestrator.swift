@@ -770,6 +770,10 @@ final class IOSPlaybackOrchestrator {
         // A pause after the stop turns the state to paused (as on Android) with the engine still
         // empty, so the engine itself is asked too (Codex and Greptile on fork PR 40).
         if hasCurrentItem && (state == .stopped || (state == .paused && !activeEngine.holdsItem)) {
+            // While it loads, the lock screen and progress read the asked position, not the empty
+            // engine's 0 or the stop's checkpoint (as the recovery path does; Android reads its
+            // seek target in LOADING the same way, Greptile on fork PR 46).
+            pendingRecoveryPosition = max(0, position)
             loadIndex(currentIndex, position: max(0, position), autoPlay: playWhenReady, completion: completion)
             return
         }

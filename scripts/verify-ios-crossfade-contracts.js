@@ -335,6 +335,14 @@ assert(
     orchestratorSeek.indexOf('seekTarget = max(0, position)') < orchestratorSeek.indexOf('state = .seeking'),
   'iOS orchestrator must report the seek target as its position while seeking.'
 );
+// A seek after a stop loads the song at the target; while it loads, the target is the position
+// read (Greptile on fork PR 46; Android reads its seek target in LOADING).
+assert(
+  orchestratorSeek.indexOf('pendingRecoveryPosition = max(0, position)') >= 0 &&
+    orchestratorSeek.indexOf('pendingRecoveryPosition = max(0, position)') <
+      orchestratorSeek.indexOf('loadIndex(currentIndex, position: max(0, position), autoPlay: playWhenReady'),
+  'iOS seek after a stop must report the target while the song loads.'
+);
 
 // The crossfade engines' load timeout is the app's `prepareTimeoutMs`, never a fixed number.
 // One budget counts from prepare start and covers the asset stage and the item wait (DJE-350):
