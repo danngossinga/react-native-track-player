@@ -213,6 +213,8 @@ final class IOSPlaybackOrchestrator {
     private let checkpointStore = PlaybackCheckpointStore()
     private var lastKnownState: State = .none
     private var pendingRecoveryPosition: Double?
+    /// The position the running seek asked for; `currentTime` reports it while `.seeking`.
+    private var seekTarget: Double?
     /// The run whose load left the active engine prepared and paused, never played since and
     /// with no system event (interruption, route change, media reset) since. A play from that
     /// state starts the prepared item instead of loading it again, as Android does
@@ -363,6 +365,12 @@ final class IOSPlaybackOrchestrator {
     }
 
     var currentTime: Double {
+        // During a seek the engine still reports where it was; the lock screen, progress events
+        // and a relative seek read the asked position instead (set by each seek, read only in
+        // `.seeking`, so it never needs clearing), like Android's `positionMs`.
+        if state == .seeking, let seekTarget {
+            return seekTarget
+        }
         let livePosition = logicalEngine.currentTime
         if livePosition > 0 {
             pendingRecoveryPosition = nil
@@ -789,6 +797,7 @@ final class IOSPlaybackOrchestrator {
                 "Playback seek was cancelled by \(reason)."
             )))
         }
+        seekTarget = max(0, position)
         state = .seeking
         emitStateIfNeeded()
         seekOperation(activeEngine, position) { [weak self, completionGate] result in

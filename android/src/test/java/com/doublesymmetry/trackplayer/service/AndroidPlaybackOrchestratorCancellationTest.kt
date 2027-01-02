@@ -96,6 +96,38 @@ class AndroidPlaybackOrchestratorCancellationTest {
         assertTrue(resolved === previousTrack)
     }
 
+    // Djeeloo 2027-01-02 (lock screen): while a seek runs, the media session and progress read the
+    // asked position, not the one the song is leaving (the session showed it at speed 0 until the
+    // seek ended). iOS does the same through `currentTime`.
+    @Test
+    fun aSeekPublishesItsTargetWhileItRuns() = runTest {
+        val engineA = FakeCrossfadeEngine("engineA")
+        val engineB = FakeCrossfadeEngine("engineB")
+        val delegate = RecordingOrchestratorDelegate()
+        val orchestrator = AndroidPlaybackOrchestrator.forTesting(
+            backgroundScope,
+            delegate,
+            engineA,
+            engineB
+        )
+        try {
+            orchestrator.setQueue(testItems(1))
+            orchestrator.play()
+            engineA.positionSource = { 12_000L }
+            delegate.snapshots.clear()
+
+            orchestrator.seekTo(40_000L)
+
+            val seeking = delegate.snapshots.filter {
+                it.orchestratorState == AndroidPlaybackOrchestratorState.SEEKING
+            }
+            assertTrue(seeking.isNotEmpty())
+            assertTrue(seeking.all { it.positionMs == 40_000L })
+        } finally {
+            orchestrator.release()
+        }
+    }
+
     @Test
     fun remappingRetainedActiveTrackPublishesItsNewIndexExactlyOnce() = runTest {
         val engineA = FakeCrossfadeEngine("engineA")

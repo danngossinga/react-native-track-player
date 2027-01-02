@@ -200,8 +200,15 @@ internal class AndroidPlaybackOrchestrator private constructor(
     val currentTrack: TrackAudioItem?
         get() = queue.getOrNull(currentIndex)
 
+    /** The position the running seek asked for; [positionMs] reports it while SEEKING. */
+    private var seekTargetMs: Long? = null
+
+    // During a seek the engine still reports where it was; the media session, progress events and
+    // a relative seek read the asked position instead (set by each seek, read only while SEEKING,
+    // so it never needs clearing), like iOS's `currentTime`.
     val positionMs: Long
         get() = when (state) {
+            AndroidPlaybackOrchestratorState.SEEKING -> seekTargetMs ?: activeEngine.positionMs
             AndroidPlaybackOrchestratorState.CROSSFADING,
             AndroidPlaybackOrchestratorState.PAUSED_DURING_CROSSFADE -> standbyEngine.positionMs
             else -> activeEngine.positionMs
@@ -676,8 +683,12 @@ internal class AndroidPlaybackOrchestrator private constructor(
     suspend fun seekTo(positionMs: Long) = withPlaybackOperation { ticket ->
         if (queue.isEmpty() || currentIndex !in queue.indices) return@withPlaybackOperation
         cancelCrossfade("seek", promoteIncoming = true)
+        // Read before SEEKING, which makes positionMs report the target: a song that must be
+        // prepared again is prepared where it was, then seeks, as before.
+        val positionBeforeSeek = this.positionMs
+        seekTargetMs = max(0L, positionMs)
         setState(AndroidPlaybackOrchestratorState.SEEKING)
-        ensureActivePrepared(currentIndex, this.positionMs, ticket)
+        ensureActivePrepared(currentIndex, positionBeforeSeek, ticket)
         ticket.ensureActive()
         activeEngine.seekTo(positionMs, timeoutMs = prepareTimeoutMs(), ticket = ticket)
         ticket.ensureActive()

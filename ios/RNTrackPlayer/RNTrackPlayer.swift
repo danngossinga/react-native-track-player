@@ -835,7 +835,7 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
             return playbackBackendAuthority.isAuthoritative(kind, identity: expectedIdentity)
         }
 
-        source.remoteCommandController.handleChangePlaybackPositionCommand = { [weak self] event in
+        source.remoteCommandController.handleChangePlaybackPositionCommand = { [weak self, weak source] event in
             guard let self = self, isAuthoritative(),
                   let event = event as? MPChangePlaybackPositionCommandEvent else {
                 return .commandFailed
@@ -846,13 +846,21 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
             // on an iPhone, 2027-01-02). Holding it at the released point with rate 0 now makes it
             // wait there; the seek's own update then brings the real rate once the sound plays
             // (fork PR 43), as Android's media session does with its state during a seek.
-            // Only while the module owns Now Playing (`autoUpdateNowPlayingInfo`); if JavaScript
-            // never seeks, the next update (a progress tick or a state change) restores the rate.
-            if self.autoUpdateNowPlayingInfo {
+            // PingPong only, and only while the module owns Now Playing (`autoUpdateNowPlayingInfo`):
+            // the standard backend's SwiftAudioEx writes no rate after a seek, so a hold there
+            // would stay. If JavaScript never seeks, the true state is published again after
+            // `playStartTimeoutMs` (the app's bound on playback starting), so rate 0 cannot stay
+            // while the sound plays (fork PR 43).
+            if kind == .pingPong, self.autoUpdateNowPlayingInfo, let source {
                 source.nowPlayingInfoController.set(keyValues: [
                     NowPlayingInfoProperty.elapsedPlaybackTime(event.positionTime),
                     NowPlayingInfoProperty.playbackRate(0)
                 ])
+                let recheck = TimeInterval(self.playStartTimeout.milliseconds) / 1000
+                DispatchQueue.main.asyncAfter(deadline: .now() + recheck) { [weak self] in
+                    guard let self, isAuthoritative() else { return }
+                    self.updateNowPlayingForOrchestrator()
+                }
             }
             self.emit(event: .RemoteSeek, body: ["position": event.positionTime])
             return .success

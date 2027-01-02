@@ -321,8 +321,19 @@ const remoteSeekHandler = section(
 assert(
   remoteSeekHandler.includes('NowPlayingInfoProperty.elapsedPlaybackTime(event.positionTime)') &&
     remoteSeekHandler.includes('NowPlayingInfoProperty.playbackRate(0)') &&
-    remoteSeekHandler.indexOf('playbackRate(0)') < remoteSeekHandler.indexOf('.RemoteSeek'),
-  'iOS remote seek must hold the lock screen at the released point with rate 0 before asking JavaScript to seek.'
+    remoteSeekHandler.indexOf('playbackRate(0)') < remoteSeekHandler.indexOf('.RemoteSeek') &&
+    remoteSeekHandler.includes('kind == .pingPong') &&
+    remoteSeekHandler.includes('[weak self, weak source]') &&
+    remoteSeekHandler.includes('playStartTimeout.milliseconds'),
+  'iOS remote seek must hold the lock screen at the released point with rate 0 (pingPong only, source held weakly, true state published again after playStartTimeoutMs) before asking JavaScript to seek.'
+);
+// While a seek runs, the position read everywhere is the asked one (Android: positionMs in SEEKING).
+const orchestratorSeek = section(orchestrator, 'func seek(to position: Double,', 'func seek(by offset: Double,');
+assert(
+  orchestrator.includes('if state == .seeking, let seekTarget {') &&
+    orchestratorSeek.indexOf('seekTarget = max(0, position)') >= 0 &&
+    orchestratorSeek.indexOf('seekTarget = max(0, position)') < orchestratorSeek.indexOf('state = .seeking'),
+  'iOS orchestrator must report the seek target as its position while seeking.'
 );
 
 // The crossfade engines' load timeout is the app's `prepareTimeoutMs`, never a fixed number.
