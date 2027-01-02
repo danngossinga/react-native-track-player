@@ -311,6 +311,20 @@ assert(
   'iOS pingPong must publish every playWhenReady change, even one without a state change (play() on an empty queue).'
 );
 
+// A lock-screen scrub holds the counter at the released point (rate 0) before the seek comes
+// back from JavaScript; without it the lock screen ran on to 41 then stepped back to 40.
+const remoteSeekHandler = section(
+  read('ios/RNTrackPlayer/RNTrackPlayer.swift'),
+  'source.remoteCommandController.handleChangePlaybackPositionCommand',
+  'source.remoteCommandController.handleNextTrackCommand'
+);
+assert(
+  remoteSeekHandler.includes('NowPlayingInfoProperty.elapsedPlaybackTime(event.positionTime)') &&
+    remoteSeekHandler.includes('NowPlayingInfoProperty.playbackRate(0)') &&
+    remoteSeekHandler.indexOf('playbackRate(0)') < remoteSeekHandler.indexOf('.RemoteSeek'),
+  'iOS remote seek must hold the lock screen at the released point with rate 0 before asking JavaScript to seek.'
+);
+
 // The crossfade engines' load timeout is the app's `prepareTimeoutMs`, never a fixed number.
 // One budget counts from prepare start and covers the asset stage and the item wait (DJE-350):
 // the item wait schedules on that deadline, never on a fresh `.now() +` delay.

@@ -840,6 +840,20 @@ public class RNTrackPlayer: RCTEventEmitter, AudioSessionControllerDelegate, IOS
                   let event = event as? MPChangePlaybackPositionCommandEvent else {
                 return .commandFailed
             }
+            // The seek itself comes back from JavaScript a moment later. Until then the lock screen
+            // keeps moving its own clock from the released point at the last published rate, then
+            // the seek publishes the real position and the counter steps back (40, 41, 40, 41 seen
+            // on an iPhone, 2027-01-02). Holding it at the released point with rate 0 now makes it
+            // wait there; the seek's own update then brings the real rate once the sound plays
+            // (fork PR 43), as Android's media session does with its state during a seek.
+            // Only while the module owns Now Playing (`autoUpdateNowPlayingInfo`); if JavaScript
+            // never seeks, the next update (a progress tick or a state change) restores the rate.
+            if self.autoUpdateNowPlayingInfo {
+                source.nowPlayingInfoController.set(keyValues: [
+                    NowPlayingInfoProperty.elapsedPlaybackTime(event.positionTime),
+                    NowPlayingInfoProperty.playbackRate(0)
+                ])
+            }
             self.emit(event: .RemoteSeek, body: ["position": event.positionTime])
             return .success
         }
